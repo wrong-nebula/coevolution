@@ -42,36 +42,108 @@ def parse_glb(glb_path: Path):
         bv = gltf["bufferViews"][acc["bufferView"]]
         off = bv.get("byteOffset", 0) + acc.get("byteOffset", 0)
         cnt = acc["count"]
-        comp = {5126: np.float32, 5125: np.uint32, 5123: np.uint16}[acc["componentType"]]
+        comp = {
+            5120: np.int8,
+            5121: np.uint8,
+            5122: np.int16,
+            5123: np.uint16,
+            5125: np.uint32,
+            5126: np.float32,
+        }[acc["componentType"]]
         nc = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}[acc["type"]]
+        stride = bv.get("byteStride")
+        elem_bytes = np.dtype(comp).itemsize * nc
+        if stride and stride != elem_bytes:
+            rows = []
+            for r in range(cnt):
+                rows.append(np.frombuffer(blob, dtype=comp, count=nc, offset=off + r * stride))
+            arr = np.asarray(rows)
+            return arr if nc > 1 else arr.reshape((cnt,))
         arr = np.frombuffer(blob, dtype=comp, count=cnt * nc, offset=off)
         return arr.reshape((cnt, nc)) if nc > 1 else arr
 
+    def node_local_matrix(node: dict) -> np.ndarray:
+        if "matrix" in node:
+            return np.array(node["matrix"], dtype=np.float64).reshape((4, 4), order="F")
+        m = np.eye(4, dtype=np.float64)
+        s = node.get("scale", [1.0, 1.0, 1.0])
+        m[0, 0], m[1, 1], m[2, 2] = float(s[0]), float(s[1]), float(s[2])
+        if "rotation" in node:
+            qx, qy, qz, qw = [float(x) for x in node["rotation"]]
+            rot_m = np.array([
+                [1.0 - 2.0 * (qy * qy + qz * qz), 2.0 * (qx * qy - qz * qw), 2.0 * (qx * qz + qy * qw), 0.0],
+                [2.0 * (qx * qy + qz * qw), 1.0 - 2.0 * (qx * qx + qz * qz), 2.0 * (qy * qz - qx * qw), 0.0],
+                [2.0 * (qx * qz - qy * qw), 2.0 * (qy * qz + qx * qw), 1.0 - 2.0 * (qx * qx + qy * qy), 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ], dtype=np.float64)
+            m = rot_m @ m
+        if "translation" in node:
+            tx, ty, tz = [float(x) for x in node["translation"]]
+            t_m = np.eye(4, dtype=np.float64)
+            t_m[:3, 3] = [tx, ty, tz]
+            m = t_m @ m
+        return m
+
+    nodes = gltf.get("nodes", [])
+    parent_of: dict[int, int] = {}
+    for ni, nd in enumerate(nodes):
+        for ch in nd.get("children", []):
+            parent_of[int(ch)] = ni
+
+    world_cache: dict[int, np.ndarray] = {}
+    def node_world_matrix(ni: int) -> np.ndarray:
+        if ni in world_cache:
+            return world_cache[ni]
+        local = node_local_matrix(nodes[ni])
+        wm = node_world_matrix(parent_of[ni]) @ local if ni in parent_of else local
+        world_cache[ni] = wm
+        return wm
+
+    materials = gltf.get("materials", [])
     opaque_tris = []
     glass_tris = []
-    for node in gltf.get("nodes", []):
+    for ni, node in enumerate(nodes):
         if "mesh" not in node:
             continue
         mesh = gltf["meshes"][node["mesh"]]
         extras = node.get("extras", {})
-        slot = str(extras.get("materialSlot", "limestone"))
-        part_id = str(extras.get("partId", node.get("name", "part")))
-        mat_arr = np.array(node.get("matrix", [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]), dtype=np.float64).reshape((4, 4), order="F")
+        node_slot = extras.get("materialSlot")
+        part_id = str(extras.get("partId", node.get("name", f"part_{ni}")))
+        mat_arr = node_world_matrix(ni)
         rot = mat_arr[:3, :3]
-        inv_t = np.linalg.inv(rot).T
+        try:
+            inv_t = np.linalg.inv(rot).T
+        except np.linalg.LinAlgError:
+            inv_t = np.eye(3, dtype=np.float64)
         det = float(np.linalg.det(rot))
 
         for prim in mesh.get("primitives", []):
-            pos = read_acc(prim["attributes"]["POSITION"]).astype(np.float64)
-            nrm = read_acc(prim["attributes"]["NORMAL"]).astype(np.float64)
-            idx = read_acc(prim["indices"]).astype(np.int64)
+            attrs = prim["attributes"]
+            pos = read_acc(attrs["POSITION"]).astype(np.float64)
+            if "indices" in prim:
+                idx = read_acc(prim["indices"]).astype(np.int64)
+            else:
+                idx = np.arange(len(pos), dtype=np.int64)
             wpos = (pos @ rot.T) + mat_arr[:3, 3]
-            wnrm = nrm @ inv_t.T
-            wnrm /= np.maximum(np.linalg.norm(wnrm, axis=1, keepdims=True), 1e-12)
+
+            has_nrm = "NORMAL" in attrs
+            if has_nrm:
+                nrm = read_acc(attrs["NORMAL"]).astype(np.float64)
+                wnrm = nrm @ inv_t.T
+                wnrm /= np.maximum(np.linalg.norm(wnrm, axis=1, keepdims=True), 1e-12)
+            else:
+                wnrm = None
+
+            slot = node_slot
+            if not slot and "material" in prim and 0 <= int(prim["material"]) < len(materials):
+                mat_name = str(materials[int(prim["material"])].get("name", "")).strip()
+                if mat_name:
+                    slot = mat_name
+            slot = str(slot or "limestone")
 
             is_glass = "glass" in slot.lower() or "glazing" in slot.lower()
             target = glass_tris if is_glass else opaque_tris
-            for t in range(0, len(idx), 3):
+            for t in range(0, len(idx) - 2, 3):
                 i0, i1, i2 = int(idx[t]), int(idx[t + 1]), int(idx[t + 2])
                 if det < 0:
                     i1, i2 = i2, i1
@@ -81,9 +153,10 @@ def parse_glb(glb_path: Path):
                 if area < 1e-8:
                     continue
                 fn /= (2.0 * area)
+                tri_n = np.stack([wnrm[i0], wnrm[i1], wnrm[i2]], axis=0) if wnrm is not None else np.stack([fn, fn, fn], axis=0)
                 target.append({
                     "p": np.stack([p0, p1, p2], axis=0),
-                    "n": np.stack([wnrm[i0], wnrm[i1], wnrm[i2]], axis=0),
+                    "n": tri_n,
                     "fn": fn,
                     "area": area,
                     "slot": slot,

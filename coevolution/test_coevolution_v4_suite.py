@@ -943,3 +943,78 @@ def test_worldtrace_field_landmark_post_fusion_poisson_eliminates_seam_regressio
     assert stats["fieldTexelPct"] > 5.0
 
 
+def test_parse_glb_without_normals_and_material_slot_fallback(tmp_path):
+    """Regression: standard glTF 2.0 / trimesh GLBs omit optional NORMAL and store slots in material.name."""
+    from bake_generation import parse_glb
+
+    sc = trimesh.Scene()
+    brass_box = trimesh.creation.box(extents=[1.0, 2.0, 1.0])
+    brass_box.apply_translation([2.5, 1.0, 0.0])
+    brass_box.visual = trimesh.visual.TextureVisuals(
+        material=trimesh.visual.material.PBRMaterial(name="brass", baseColorFactor=[0.8, 0.6, 0.2, 1.0])
+    )
+    glass_pane = trimesh.creation.box(extents=[0.1, 1.0, 1.0])
+    glass_pane.visual = trimesh.visual.TextureVisuals(
+        material=trimesh.visual.material.PBRMaterial(name="glass", baseColorFactor=[0.5, 0.8, 0.9, 0.4])
+    )
+    sc.add_geometry(brass_box, node_name="boiler_drum", geom_name="boiler_drum")
+    sc.add_geometry(glass_pane, node_name="gauge_glass", geom_name="gauge_glass")
+    glb_p = tmp_path / "no_normals.glb"
+    sc.export(glb_p)
+
+    opaque, glass = parse_glb(glb_p)
+    assert len(opaque) == 12
+    assert len(glass) == 12
+    assert all(t["slot"] == "brass" for t in opaque)
+    assert all(t["slot"] == "glass" for t in glass)
+    for tri in opaque + glass:
+        norms = np.linalg.norm(tri["n"], axis=1)
+        assert np.allclose(norms, 1.0, atol=1e-5)
+    xs = np.concatenate([t["p"][:, 0] for t in opaque])
+    assert abs(float(xs.mean()) - 2.5) < 1e-4
+
+
+def test_coacd_large_multicomponent_fast_path():
+    """Regression: >64 watertight components (e.g., 71-part chapel) must stay on exact fast path."""
+    import time
+    from mujoco_support_audit import decompose_mesh_coacd
+
+    boxes = []
+    for i in range(75):
+        b = trimesh.creation.box(extents=[0.35, 0.35, 0.5])
+        b.apply_translation([(i % 15) * 0.6, (i // 15) * 0.6, 0.25])
+        boxes.append(b)
+    merged = trimesh.util.concatenate(boxes)
+    t0 = time.perf_counter()
+    hulls = decompose_mesh_coacd(np.asarray(merged.vertices), np.asarray(merged.faces))
+    dt = time.perf_counter() - t0
+    assert len(hulls) == 75
+    assert dt < 2.0, f"Expected fast connected-component path (<2s), took {dt:.2f}s"
+
+
+def test_coacd_watertight_perforated_wall_no_sigabrt():
+    """Regression: watertight perforated walls must use preprocess_mode='off' to avoid CoACD C++ SIGABRT."""
+    from mujoco_support_audit import decompose_mesh_coacd
+    from sculpt_backend import UniversalManifoldSculptor
+
+    wall = trimesh.creation.box(extents=[4.0, 0.48, 3.0])
+    wall.apply_translation([0.0, 0.0, 1.5])
+    sculptor = UniversalManifoldSculptor()
+    perforated, rep = sculptor.apply_operations(
+        wall,
+        [{"op": "carve", "shape": "box", "center": [0.0, 0.0, 1.5], "extents": [1.4, 1.0, 1.2]}],
+    )
+    assert rep.operations_applied == 1
+    assert rep.is_watertight
+    hulls = decompose_mesh_coacd(np.asarray(perforated.vertices), np.asarray(perforated.faces))
+    assert len(hulls) >= 2
+    # Center of the carved window hole must remain strictly outside every convex hull
+    center = np.array([0.0, 0.0, 1.5])
+    for hv, hf in hulls:
+        hm = trimesh.Trimesh(vertices=hv, faces=hf, process=True)
+        v0 = hm.vertices[hm.faces[:, 0]]
+        inside = bool(np.all(np.einsum("ij,ij->i", center[None, :] - v0, hm.face_normals) < -1e-3))
+        assert not inside, "Window opening was blocked by a convex hull!"
+
+
+

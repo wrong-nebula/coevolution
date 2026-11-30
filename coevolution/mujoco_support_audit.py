@@ -243,6 +243,18 @@ def _run_coacd_raw(
     max_convex_hull: int,
     max_tris_direct: int,
 ) -> list[tuple[np.ndarray, np.ndarray]]:
+    # CoACD's `preprocess_mode="auto"` can abort the entire process (C++ SIGABRT /
+    # std::logic_error) on watertight perforated walls/arches. Choose explicitly in Python:
+    # watertight low/medium-poly meshes use `preprocess_mode="off"` (exact & ~10x faster);
+    # open or high-poly meshes use `preprocess_mode="on"`.
+    is_wt = False
+    if len(faces) <= max_tris_direct:
+        try:
+            tm = trimesh.Trimesh(vertices=verts, faces=faces, process=True)
+            is_wt = bool(tm.is_watertight and tm.is_volume)
+        except Exception:
+            is_wt = False
+
     cm = coacd.Mesh(np.ascontiguousarray(verts, dtype=np.float64), np.ascontiguousarray(faces, dtype=np.int32))
     if len(faces) > max_tris_direct:
         raw = coacd.run_coacd(
@@ -254,13 +266,20 @@ def _run_coacd_raw(
             decimate=True,
             max_ch_vertex=128,
         )
+    elif is_wt:
+        raw = coacd.run_coacd(
+            cm,
+            threshold=threshold,
+            max_convex_hull=max_convex_hull,
+            preprocess_mode="off",
+        )
     else:
         raw = coacd.run_coacd(
             cm,
             threshold=threshold,
             max_convex_hull=max_convex_hull,
-            preprocess_mode="auto",
-            preprocess_resolution=60,
+            preprocess_mode="on",
+            preprocess_resolution=50,
         )
     hulls: list[tuple[np.ndarray, np.ndarray]] = []
     for hv, hf in raw:
@@ -313,18 +332,25 @@ def decompose_mesh_coacd(
 
     hulls: list[tuple[np.ndarray, np.ndarray]] = []
 
-    # Fast exact path for concatenated multi-solid meshes (e.g., floor + walls + roof boxes):
+    # Fast exact path for concatenated multi-solid meshes (e.g., floor + walls + roof boxes,
+    # procedural buildings with 50-200 sub-parts, mechanical assemblies):
     # welding coincident GLB/OBJ vertices (`process=True`) before splitting connected components
     # preserves exact 0.0mm surface coordinates on convex solids while running CoACD on any
     # concave component (avoiding slow voxel remeshing and thin-slab inflation on unwelded GLBs).
     if len(f) <= max_tris_direct:
         try:
             mesh = trimesh.Trimesh(vertices=v, faces=f, process=True)
-            comps = mesh.split(only_watertight=False)
-            if 1 < len(comps) <= max(max_convex_hull, 64) and all(len(c.faces) >= 4 and abs(float(c.volume)) > 1e-10 for c in comps):
+            raw_comps = mesh.split(only_watertight=False)
+            valid_comps = [c for c in raw_comps if len(c.faces) >= 4 and abs(float(c.volume)) > 1e-10]
+            max_comp_fast = max(max_convex_hull, 256)
+            if 1 < len(valid_comps) <= max_comp_fast:
                 comp_hulls: list[tuple[np.ndarray, np.ndarray]] = []
-                budget = max(2, max_convex_hull // max(1, len(comps)))
-                for c in comps:
+                n_concave = sum(
+                    1 for c in valid_comps
+                    if is_mesh_nonconvex(np.asarray(c.vertices, dtype=np.float64), np.asarray(c.faces, dtype=np.int32))
+                )
+                budget = max(2, max_convex_hull // max(1, n_concave)) if n_concave > 0 else 2
+                for c in valid_comps:
                     cv = np.asarray(c.vertices, dtype=np.float64)
                     cf = np.asarray(c.faces, dtype=np.int32)
                     if is_mesh_nonconvex(cv, cf):
@@ -333,7 +359,7 @@ def decompose_mesh_coacd(
                         vh = _validate_hull(cv, cf)
                         if vh is not None:
                             comp_hulls.append(vh)
-                if comp_hulls and len(comp_hulls) <= max(max_convex_hull * 2, 96):
+                if comp_hulls and len(comp_hulls) <= max(max_convex_hull * 2, 256):
                     hulls = comp_hulls
         except Exception:
             hulls = []
