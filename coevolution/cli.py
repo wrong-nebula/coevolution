@@ -25,6 +25,7 @@ TEST_FILES = [
     "coevolution/test_mapanything_pipeline.py",
     "coevolution/test_paint_registration.py",
     "coevolution/test_coevolution_v4_suite.py",
+    "coevolution/test_blender_backend.py",
 ]
 
 
@@ -52,6 +53,9 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     sam3_ckpt = Path(os.environ.get("SAM3_CKPT", str(conductor / "sam3.pt")))
     ma_py = _resolve_mapanything_python()
     ma_ready = Path(ma_py).exists() and (ROOT / ".venv-mapanything" / "bin" / "python").exists()
+    from blender_backend import find_blender_binary
+
+    blender_bin = find_blender_binary()
     info = {
         "repoRoot": str(ROOT),
         "python": sys.executable,
@@ -78,8 +82,10 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
             "node": shutil.which("node"),
             "npm": shutil.which("npm"),
             "uv": shutil.which("uv"),
+            "blender": str(blender_bin) if blender_bin else None,
         },
         "backends": {
+            "blenderReady": blender_bin is not None,
             "instancereconCpuReady": _has_pkg("numpy") and _has_pkg("scipy") and _has_pkg("PIL"),
             "mapanythingPython": ma_py,
             "mapanythingVenvPresent": ma_ready,

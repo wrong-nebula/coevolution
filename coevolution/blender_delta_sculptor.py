@@ -1,0 +1,319 @@
+"""Token-Optimized Vision-Guided Delta Sculptor for Warm Blender 5.3 Daemon.
+
+Implements the Co-Evolution x Blender optimization architecture:
+  - Keeps one headless Blender 5.3 worker warm across Gen 0 -> Gen 5+ (1x cold start).
+  - Pins an immutable static system prompt with prompt-caching hints (`cache_control`).
+  - Feeds only a compact ~12-token/part bounding-box digest (`get_state_digest`) +
+    adaptive 2x2 contact sheets (768px for inner steps, 1024px for milestones).
+  - LLM emits tiny JSON delta patches (`upsert` / `delete` / `booleans`) with
+    `mirror: "x"|"y"|"xy"` and `radial_array` shorthands (~100-250 output tokens/gen).
+  - Runs <50ms in-Blender `audit_scene` geo-gate BEFORE any next render/VLM call;
+    if floating islands or non-manifold parts appear, triggers a text-only repair
+    turn (0 vision tokens!) or rolls back cleanly via `restore_snapshot`.
+"""
+from __future__ import annotations
+
+import json
+import tempfile
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import sys
+_COEVO_DIR = Path(__file__).resolve().parent
+if str(_COEVO_DIR) not in sys.path:
+    sys.path.insert(0, str(_COEVO_DIR))
+
+from blender_backend import BlenderManifoldBackend
+from vision_sculptor import encode_image_data_url, extract_json_payload, load_openrouter_key
+
+# Immutable static prefix — kept byte-identical across generations for OpenRouter/provider prefix caching.
+BLENDER_DELTA_SYSTEM_PROMPT = """You are a master 3D hard-surface & architectural sculptor operating a live Blender 5.3 modifier-stack scene via compact JSON DELTA PATCHES.
+Coordinate system: Z-up meters, -Y is front, ground is Z=0.
+
+Compare Image 1 (Current Blender 2x2 render) against Image 2 (Target photoreal concept 2x2) and the compact PARTS digest.
+Emit ONLY the changed/added/deleted parts needed to push silhouette, architectural/mechanical relief, secondary craft, and proportion closer to the target.
+
+Return ONLY valid JSON:
+{
+  "rationale": "1 concise sentence explaining the structural upgrade",
+  "materials": { "opt_new_mat": {"rgba": [r,g,b,1], "metallic": 0.0, "roughness": 0.45} },
+  "delete": ["optional_part_id_to_remove"],
+  "upsert": [
+    {
+      "id": "unique_part_id",
+      "shape": "beveled_box|cast_housing|lathe|bored_collar|sds_cylinder|cone|sphere|curve_tube|arched_wall|sori_roof|fender_arch|text_3d",
+      "material": "mat_name",
+      "center": [x, y, z],
+      "rotation_deg": [rx, ry, rz],
+      "mirror": "x|y|xy",
+      "radial_array": {"count": 12, "radius": 1.1, "axis": "z", "pivot": [0,0,5.2]},
+      "...shape params..."
+    }
+  ],
+  "booleans": [
+    {"target": "existing_part_id", "op": "carve", "cutter": {"shape": "beveled_box", "extents": [w,d,h], "center": [x,y,z]}}
+  ]
+}
+
+Shape parameters:
+- beveled_box: extents=[w,d,h], bevel=0.02, segments=3
+- cast_housing: extents=[w,d,h], taper_top=0.84, rake_front=0.0, bevel=0.05, levels=2
+- lathe: profile_rz=[[r,z],...] (local Z around center, start/end r=0 for solid), sides=32
+- bored_collar: outer_r, bore_r, length, bevel
+- sds_cylinder / cone: radius, radius_top, height, sides=28
+- curve_tube: points=[[x,y,z],...], radius=0.04, smooth=true
+- arched_wall: width, height, thickness, arch_span, arch_spring, arch_rise (center Z = bottom of wall)
+- sori_roof: width, depth, rise, top_width, top_depth, sag, corner_lift, thickness, kawara_ribs=true, tile_material
+- fender_arch: radius, width, thickness, arc_deg
+
+Strict craft rules:
+1. ZERO floating parts: every added/moved part must physically embed >=0.02m into its supporting part or ground Z=0.
+2. Exploit `mirror` ("x","y","xy") and `radial_array` so 12-24 repeated mullions, brackets, balusters, bolts, or ribs cost ONE single JSON entry!
+3. Keep each delta focused and crisp (3 to 9 high-impact part upserts or boolean carves per generation).
+4. Never delete primary structural massing unless replacing it in the same patch with a higher-craft version."""
+
+
+@dataclass
+class DeltaGenerationResult:
+    generation: int
+    rationale: str
+    patch: dict[str, Any]
+    audit: dict[str, Any]
+    usage: dict[str, Any]
+    repair_turns: int = 0
+    rolled_back: bool = False
+    render_sec: float = 0.0
+    patch_sec: float = 0.0
+    sheet_path: str = ""
+    glb_path: str = ""
+
+
+def _call_openrouter_json(
+    *,
+    api_key: str,
+    model: str,
+    messages: list[dict[str, Any]],
+    effort: str = "low",
+    max_tokens: int = 1600,
+    timeout: int = 150,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "temperature": 0.2,
+        "max_tokens": int(max_tokens),
+        "reasoning": {"effort": effort},
+    }
+    req = urllib.request.Request(
+        "https://openrouter.ai/api/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://github.com/wrong-nebula/coevolution",
+            "X-Title": "Co-Evolution Blender Delta Sculptor",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    choice = data["choices"][0]["message"]
+    content = choice.get("content", "")
+    if isinstance(content, list):
+        content = "\n".join(str(p.get("text", "")) for p in content if isinstance(p, dict))
+    usage = data.get("usage", {}) or {}
+    return extract_json_payload(str(content)), usage
+
+
+def _extract_usage_summary(usage: dict[str, Any]) -> dict[str, int]:
+    pt = int(usage.get("prompt_tokens", 0) or 0)
+    ct = int(usage.get("completion_tokens", 0) or 0)
+    tt = int(usage.get("total_tokens", pt + ct) or (pt + ct))
+    details = usage.get("prompt_tokens_details") or {}
+    cached = int(details.get("cached_tokens", 0) or 0)
+    return {
+        "prompt_tokens": pt,
+        "cached_tokens": cached,
+        "uncached_prompt_tokens": max(0, pt - cached),
+        "completion_tokens": ct,
+        "total_tokens": tt,
+    }
+
+
+def _sanitize_delta_patch(raw: dict[str, Any], max_upsert: int = 12, max_booleans: int = 6) -> dict[str, Any]:
+    materials = raw.get("materials") if isinstance(raw.get("materials"), dict) else {}
+    delete = [str(x) for x in (raw.get("delete") or []) if isinstance(x, str)][:12]
+    upsert = []
+    for item in (raw.get("upsert") or [])[:max_upsert]:
+        if not isinstance(item, dict) or not item.get("shape"):
+            continue
+        p = dict(item)
+        if "levels" in p:
+            p["levels"] = max(0, min(int(p["levels"]), 2))
+        if "segments" in p:
+            p["segments"] = max(1, min(int(p["segments"]), 4))
+        if "sides" in p:
+            p["sides"] = max(6, min(int(p["sides"]), 48))
+        if isinstance(p.get("radial_array"), dict):
+            ra = dict(p["radial_array"])
+            ra["count"] = max(1, min(int(ra.get("count", 8)), 32))
+            p["radial_array"] = ra
+        upsert.append(p)
+    booleans = []
+    for b in (raw.get("booleans") or [])[:max_booleans]:
+        if isinstance(b, dict) and b.get("target") and isinstance(b.get("cutter"), dict):
+            booleans.append(b)
+    return {
+        "rationale": str(raw.get("rationale", "")),
+        "materials": materials,
+        "delete": delete,
+        "upsert": upsert,
+        "booleans": booleans,
+    }
+
+
+class BlenderDeltaSculptor:
+    """Token-optimized multi-generation Vision -> Blender Delta Patch sculptor."""
+
+    def __init__(
+        self,
+        backend: BlenderManifoldBackend,
+        *,
+        model: str = "google/gemini-4-neon",
+        api_key: str | None = None,
+    ) -> None:
+        self.backend = backend
+        self.model = model
+        self._api_key = api_key
+
+    def evolve_one_generation(
+        self,
+        *,
+        generation: int,
+        prompt: str,
+        stage_goal: str,
+        current_sheet_png: Path,
+        target_sheet_png: Path,
+        out_dir: Path,
+        tile_size: int = 384,
+        cycles_samples: int = 32,
+        is_milestone: bool = False,
+        effort: str = "low",
+        max_repair_turns: int = 1,
+    ) -> DeltaGenerationResult:
+        api_key = self._api_key or load_openrouter_key()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        snap_path = out_dir / f"pre_gen{generation}_snapshot.blend"
+        self.backend.save_snapshot(snap_path)
+
+        digest = self.backend.get_state_digest()
+        img_max_side = 1024 if is_milestone else 768
+
+        sys_msg: dict[str, Any] = {
+            "role": "system",
+            "content": [
+                {
+                    "type": "text",
+                    "text": BLENDER_DELTA_SYSTEM_PROMPT,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ],
+        }
+        user_msg: dict[str, Any] = {
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": (
+                        f"Subject: {prompt}\n"
+                        f"Generation {generation} focus: {stage_goal}\n\n"
+                        f"{digest['digest']}\n\n"
+                        f"Image 1 = Current Blender 2x2 render. Image 2 = Target FLUX 3 Klein concept 2x2.\n"
+                        f"Emit a tight, high-craft JSON delta patch for Generation {generation}."
+                    ),
+                },
+                {"type": "image_url", "image_url": {"url": encode_image_data_url(current_sheet_png, max_side=img_max_side)}},
+                {"type": "image_url", "image_url": {"url": encode_image_data_url(target_sheet_png, max_side=img_max_side)}},
+            ],
+        }
+
+        raw_patch, raw_usage = _call_openrouter_json(
+            api_key=api_key,
+            model=self.model,
+            messages=[sys_msg, user_msg],
+            effort=effort,
+            max_tokens=1800,
+        )
+        total_usage = _extract_usage_summary(raw_usage)
+        patch = _sanitize_delta_patch(raw_patch)
+
+        patch_resp = self.backend.patch_scene(
+            upsert=patch["upsert"],
+            delete=patch["delete"],
+            booleans=patch["booleans"],
+            materials=patch["materials"],
+        )
+        audit = self.backend.audit_scene()
+
+        # Zero-vision-token text-only repair loop if the <50ms in-Blender geo-gate catches floating/non-manifold defects
+        repair_turns = 0
+        rolled_back = False
+        while not audit.get("passed", False) and repair_turns < max_repair_turns:
+            repair_turns += 1
+            repair_msg = {
+                "role": "user",
+                "content": (
+                    f"IN-BLENDER GEO-GATE FAILED ({audit.get('audit_ms')}ms) — NO IMAGES NEEDED.\n"
+                    f"floating_islands: {json.dumps(audit.get('floating_islands', []))}\n"
+                    f"non_manifold_objects: {json.dumps(audit.get('non_manifold_objects', []))}\n"
+                    f"Emit a tiny JSON delta patch (delete or reposition/embed those specific part IDs >=0.04m into supporting geometry) so geo-gate passes."
+                ),
+            }
+            rep_raw, rep_usage = _call_openrouter_json(
+                api_key=api_key,
+                model=self.model,
+                messages=[sys_msg, {"role": "assistant", "content": json.dumps(patch)}, repair_msg],
+                effort="low",
+                max_tokens=800,
+            )
+            ru = _extract_usage_summary(rep_usage)
+            for k in total_usage:
+                total_usage[k] += ru[k]
+            rep_patch = _sanitize_delta_patch(rep_raw)
+            self.backend.patch_scene(
+                upsert=rep_patch["upsert"],
+                delete=rep_patch["delete"],
+                booleans=rep_patch["booleans"],
+                materials=rep_patch["materials"],
+            )
+            audit = self.backend.audit_scene()
+
+        if not audit.get("passed", False):
+            # Clean transactional rollback so broken geometry never pollutes the lineage
+            self.backend.restore_snapshot(snap_path)
+            audit = self.backend.audit_scene()
+            rolled_back = True
+
+        glb_path = out_dir / f"gen{generation}.glb"
+        sheet_path = out_dir / f"gen{generation}_cycles_2x2.png"
+        self.backend.export_glb(glb_path)
+        rend = self.backend.render_contact_sheet(
+            sheet_path,
+            tile_size=tile_size,
+            samples=cycles_samples,
+        )
+        return DeltaGenerationResult(
+            generation=generation,
+            rationale=patch["rationale"],
+            patch=patch,
+            audit=audit,
+            usage=total_usage,
+            repair_turns=repair_turns,
+            rolled_back=rolled_back,
+            render_sec=float(rend.get("render_sec", 0.0)),
+            patch_sec=float(patch_resp.get("patch_sec", 0.0)),
+            sheet_path=str(sheet_path),
+            glb_path=str(glb_path),
+        )
