@@ -1,0 +1,86 @@
+# Co-Evolution
+
+> Bidirectional paint-to-geometry 3D architectural co-evolution: calibrated multi-view painting, MapAnything metric depth, InstanceRecon N=4 colored TSDF + 5 cm shifted-seam carving, local Meta SAM 3 semantic lifting, MuJoCo structural support audits, and autonomous parametric sculpting.
+
+Repository: https://github.com/wrong-nebula/coevolution
+Companion PBR Mesh Texturer: https://github.com/wrong-nebula/potemkin3D
+
+## Quick Agent Setup ($0, Pure CPU First)
+
+1. Clone and install base Python + Node dependencies:
+   ```bash
+   git clone https://github.com/wrong-nebula/coevolution.git
+   cd coevolution
+   pip install -r requirements.txt
+   python3 coevolution/cli.py doctor
+   python3 coevolution/cli.py test
+   ```
+2. Check `doctor` JSON output before running neural/paid stages:
+   - `backends.instancereconCpuReady`: Pure NumPy/SciPy (HiGHS MILP) — runs anywhere at `$0`.
+   - `backends.mapanythingVenvPresent`: Run `bash coevolution/setup_mapanything_env.sh` (~6.5 GB disk, Apache-2.0 weights) if you need local calibrated metric depth.
+   - `backends.sam3CheckpointPresent`: Set `SAM3_CKPT=/path/to/sam3.pt` if extracting local Meta SAM 3 semantic masks (`$0` MPS/CUDA/CPU).
+   - `apiKeysConfigured`: `FAL_KEY` (multi-view painting) and `OPENROUTER_API_KEY` (autonomous sculptor) are ONLY needed for paid generation rounds; all perception, InstanceRecon, SAM 3, MuJoCo audit, and baking stages run offline at `$0`.
+
+## Unified CLI (`coevolution/cli.py`)
+
+Prefer `python3 coevolution/cli.py <subcommand>` over calling internal scripts directly:
+
+- `python3 coevolution/cli.py doctor` — Machine-readable JSON environment check (`$0`).
+- `python3 coevolution/cli.py test` — Pure-CPU unit, property-based (`hypothesis`), physics & camera-math parity suite (`85+` tests, `$0`).
+- `python3 coevolution/cli.py bench [--out <report.json>]` — Bundled `$0` 5-domain synthetic GT judge (`architecture`, `mechanical`, `concave_interior`, `organic_rock`, `vehicle`) measuring Chamfer, F1@5cm, registration accuracy, sparse Poisson seam reduction, and CoACD MuJoCo defect catch.
+- `python3 coevolution/cli.py pipeline --views-dir <views> [--glb <mesh.glb>] [--domain <domain>]` — Unified single-process closed-loop offline DAG emitting `certificate.json` (`$0`).
+- `python3 coevolution/cli.py sam3 --views-dir <views> [--domain architecture|mechanical|concave_interior|organic_rock|vehicle|generic] --out <masks.npz>` — Local Meta SAM 3 per-view semantic mask extraction (`$0`).
+- `python3 coevolution/cli.py hull --views-dir <views> --out-dir <out> [--sam3-masks <masks.npz>]` — InstanceRecon N=4 colored TSDF + non-coarsening Marching Cubes visual hull extraction (`$0`). Emits `visual_hull.json` + `visual_hull_sheet.png`.
+- `python3 coevolution/cli.py proposals --views-dir <views> --out-dir <out> [--sam3-masks <masks.npz>]` — Grounded 3D proposal discovery (`$0`). Emits `proposals.json`, `proposal_P*.png`, `proposals_sheet.png`.
+- `python3 coevolution/cli.py depth --mode views --views-dir <views> [--conditioning pose+depth|pose-only]` — Local MapAnything calibrated metric depth (`$0`).
+- `python3 coevolution/cli.py bake --glb <mesh.glb> --views-dir <views> --out-dir <out> [--uv-mode xatlas|planar] [--poisson-solver sparse|jacobi] [--material-map <json>]` — Conformal `xatlas` + float32 sparse Screened-Poisson UV albedo & PBR bake (`$0`).
+- `python3 coevolution/cli.py offline-v3 --views-dir <views> [--glb <mesh.glb>] [--skip-depth]` — Full `$0` offline perception & bake pass.
+
+## Input & Output Data Contracts
+
+### Required `<views_dir>` layout (produced by capture stage or offline fixtures)
+- `views.json` — Manifest with `views[]` entries (`id`, `label`, `fov`, `position`, `target`, `painted`, `geoPos`, `geoNrm`, `mogeNormal`, `mogeDepth`, `mogeValid`).
+- Painted RGB tiles (`*.png`), world-space G-buffer position (`*_geo_pos.bin`, float32 RGBA) and normals (`*_geo_nrm.bin`).
+- Coordinates: **Z-up** inside Python geometry/voxel modules (`bbox_min_zup`, `bbox_max_zup`); **Y-up** exported alongside for Three.js (`(x, y, z)_zup -> (x, z, -y)_yup`).
+
+### Portable SAM 3 Mask Format (`sam3_masks.npz`)
+Produced by `coevolution/sam3_masks.py` and consumed by `instancerecon_volumes.load_external_masks()`:
+- `view_names`: `str[V]`
+- `masks_{vi}`: `bool[K, H, W]` (Appendix-B filtered: score >= 0.4, area >= 50 px, nested >70% suppression, whole-building non-structural area cap <= 0.24)
+- `scores_{vi}`: `float32[K]`
+- `labels_{vi}`: `str[K]`
+- `is_structural_{vi}`: `bool[K]` (`roof`, `wall`, `plinth` pinned cleanly so they do not collapse coloring separability)
+
+### Output Artifacts
+- `visual_hull.json` — `overhangs[]`, `concavities[]`, `refined_overhangs[]` (5 cm voxel AABBs + volumes + semantic labels), `coloring` (`separability`, `conflict_weight`, `n_colors`).
+- `proposals.json` — `proposals[]` compatible with `local_mapanything.py --mode guides` and `agent_sculptor.py`, carrying `id`, `tier`, `routing`, `semantic_label`, `best_view_idx`, `uv_box`, `bbox_min_zup`, `bbox_max_zup`, `bbox_min_yup`, `bbox_max_yup`.
+
+## Core Python Library API (`coevolution/instancerecon_volumes.py`)
+
+Import directly when integrating into another 3D reconstruction or world-modeling pipeline:
+- `extract_multiview_instances(...)` — 2D mask/overhang extraction + calibrated multi-view reprojection matching.
+- `solve_volume_coloring(instances, n_colors=4)` — Exact proximity-weighted graph coloring via `scipy.optimize.milp` (HiGHS), returning `ColoringResult(assignments, separability, conflict_weight)`.
+- `fuse_colored_tsdf(...)` — Per-volume TSDF fusion with other-volume free-space carving and depth-jump unassigned borders (`tau=0.08 m`).
+- `refine_shifted_seam_tsdf(...)` — Shifted-seam 5 cm local refinement over active cluster and thin-instance AABBs.
+- `run_instancerecon_visual_hull(...)` — End-to-end single-call pipeline.
+
+## Hard Guardrails & Pitfalls for Agents
+
+- **Cost safety:** Never pass `--allow-paid-paint` to `run_coevolution_v3.mjs` or invoke `agent_sculptor.py` without explicit user approval and a `--max-cost-usd` cap. All perception, InstanceRecon, SAM 3, MuJoCo audit, and baking steps are `$0`.
+- **Whole-building SAM 3 prompt guard:** Do NOT raise `max_non_structural_area_frac` above `0.24` in `sam3_masks.py` or disable the `>75% geo_mask` rejection in `instancerecon_volumes.py`; loose prompts like `"stone quoin"` match whole facades (`32–38%` of frame) and collapse N=4 separability.
+- **Depth noise floor:** At ~20 m stand-off, MapAnything has a `26–45 mm` synthetic noise floor (`71–103 mm` on real diffusion paints). Keep shallow surface recesses routed via MoGe normal residuals; route volumetric additions (`> 3x` noise floor) via InstanceRecon + MapAnything metric depth.
+- **Multi-view PBR texturing:** If the user only needs standalone multi-view PBR mesh texturing (no geometry sculpting), use companion repo https://github.com/wrong-nebula/potemkin3D instead.
+
+## Key Files
+
+- [README.md](README.md): Overview, architecture loop, pipeline figures, and quickstart.
+- [SKILL.md](SKILL.md): Agent skill instructions for turnkey execution.
+- [coevolution/cli.py](coevolution/cli.py): Unified CLI dispatcher (`doctor`, `test`, `sam3`, `hull`, `proposals`, `depth`, `bake`, `offline-v3`).
+- [coevolution/instancerecon_volumes.py](coevolution/instancerecon_volumes.py): N=4 HiGHS MILP coloring, multi-view mask lifting, colored TSDF, and 5 cm shifted-seam refinement.
+- [coevolution/sam3_masks.py](coevolution/sam3_masks.py): Local Meta SAM 3 mask CLI with Appendix-B + whole-building FP guards.
+- [coevolution/visual_hull_3d.py](coevolution/visual_hull_3d.py): 3D visual hull CLI (`--backend instancerecon --num-volumes 4 --fine-refine`).
+- [coevolution/discover_proposals.py](coevolution/discover_proposals.py): 3D proposal discovery CLI (`--clustering instancerecon --sam3-masks`).
+- [coevolution/local_mapanything.py](coevolution/local_mapanything.py): Calibrated MapAnything metric depth & sculpting guides.
+- [coevolution/mujoco_support_audit.py](coevolution/mujoco_support_audit.py): Rigid-body contact & structural support physics audit.
+- [coevolution/bake_v2_mrf_poisson.py](coevolution/bake_v2_mrf_poisson.py): Multi-view MRF + Poisson UV baker.
+- [coevolution/run_coevolution_v3.mjs](coevolution/run_coevolution_v3.mjs): Offline `$0` perception runner & guarded paid generational loop.

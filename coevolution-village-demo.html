@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Alpine Village Co-Evolution · Exterior &amp; Interiors Pure-Clay Tech Demo</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #121418;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Helvetica Neue", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    /* Full-bleed 2D Reference -> Detection Box Laser Wipe Layer (reused for Aerial + all 4 Interiors!) */
+    #ref-wrap {
+      position: fixed;
+      inset: 0;
+      z-index: 8;
+      pointer-events: none;
+      opacity: 0;
+      overflow: hidden;
+      background: #101216;
+    }
+    #ref-raw, #ref-det {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform-origin: center center;
+    }
+    #ref-det {
+      clip-path: inset(0 100% 0 0);
+    }
+    #ref-scanline {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: -10px;
+      width: 3px;
+      background: #9ce6ff;
+      box-shadow: 0 0 24px 7px rgba(120, 220, 255, 0.90);
+      opacity: 0;
+    }
+    /* Soft invisible-edge bottom-left scrim so thin white caption reads crisply over both dark photos & bright clay */
+    #cap-scrim {
+      position: fixed;
+      left: 0;
+      bottom: 0;
+      width: 58%;
+      height: 28%;
+      background: radial-gradient(ellipse at 0% 100%, rgba(12, 15, 20, 0.62) 0%, rgba(12, 15, 20, 0.24) 48%, rgba(12, 15, 20, 0.0) 76%);
+      pointer-events: none;
+      z-index: 12;
+      opacity: 0;
+    }
+    #caption {
+      position: fixed;
+      left: 56px;
+      bottom: 44px;
+      pointer-events: none;
+      z-index: 15;
+      opacity: 0;
+      text-shadow: 0 2px 16px rgba(8, 10, 14, 0.92), 0 1px 4px rgba(8, 10, 14, 0.85);
+    }
+    #cap-kicker {
+      font-family: "SF Mono", ui-monospace, Menlo, monospace;
+      font-size: 13px;
+      font-weight: 500;
+      letter-spacing: 0.22em;
+      text-transform: uppercase;
+      color: rgba(238, 234, 226, 0.72);
+      margin-bottom: 6px;
+    }
+    #cap-title {
+      font-size: 24px;
+      font-weight: 400;
+      letter-spacing: 0.04em;
+      color: rgba(250, 248, 244, 0.96);
+      line-height: 1.18;
+    }
+    #fade {
+      position: fixed;
+      inset: 0;
+      background: #101216;
+      pointer-events: none;
+      z-index: 25;
+      opacity: 1;
+    }
+  </style>
+</head>
+<body>
+  <div id="ref-wrap">
+    <img id="ref-raw" src="/village-aerial/sky_view.png" alt="" />
+    <img id="ref-det" src="/village-aerial/sky_detected.png" alt="" />
+    <div id="ref-scanline"></div>
+  </div>
+  <div id="cap-scrim"></div>
+  <div id="caption">
+    <div id="cap-kicker"></div>
+    <div id="cap-title"></div>
+  </div>
+  <div id="fade"></div>
+  <script type="module" src="/src/coevolution/village_demo.ts"></script>
+</body>
+</html>

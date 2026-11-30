@@ -1,0 +1,523 @@
+#!/usr/bin/env python3
+"""Generation 1: Historic Octagonal Stone & Shingled Smock Windmill (`smock-windmill`).
+
+Round 1/6 Co-Evolution Upgrade over Gen 0:
+  1. Cantilevered octagonal timber reefing stage gallery (`R_gal = R_base_top + 1.04`)
+     with perimeter rim fascia boards and 8 pairs (= 16) of diagonal timber raking struts
+     bracing the gallery underside down to the battered octagonal stone base.
+  2. Octagonal X-braced timber gallery balustrades (`z_gal1 + BUTT .. z_gal1 + 1.05`)
+     with 8 chamfered corner newel posts, top/bottom rails, and offset diagonal X-braces
+     across the 7 closed bays (leaving the East +X bay open for the stair landing).
+  3. Exterior timber access staircase on the East (+X) flank ascending from ground pads
+     (`z = 0`) to the gallery rim with twin sloped stringers, 14 horizontal treads, and
+     twin sloped handrails on vertical posts.
+  4. Alternating long/short dressed limestone corner quoins (`limestone` slot) climbing
+     all 8 outer corners of the battered octagonal stone lower base (`BUTT`-proud).
+
+All Gen 0 parametric controls (`width`, `length`, `height`), hollow interiors, and real
+`meshBoolean` through-wall openings are preserved intact.
+"""
+from __future__ import annotations
+
+import math
+import sys
+from pathlib import Path
+
+_COEVO_DIR = str(Path(__file__).resolve().parent)
+if _COEVO_DIR not in sys.path:
+    sys.path.insert(0, _COEVO_DIR)
+from paths import resolve_procgen_recipes
+
+PROCGEN_RECIPES = resolve_procgen_recipes()
+if str(PROCGEN_RECIPES) not in sys.path:
+    sys.path.insert(0, str(PROCGEN_RECIPES))
+
+from kitlib import Kit, Graph, C, control, port
+
+OUT_ROOT = Path(__file__).resolve().parent / "workspace_windmill"
+BUTT = 0.0005  # 0.5 mm butt clearance invariant (0 self-intersections, <= 3 mm pgm audit contact)
+COS225 = math.cos(math.pi / 8.0)  # flat-to-vertex ratio for regular octagon
+TAN225 = math.tan(math.pi / 8.0)  # half-edge / flat-radius ratio for regular octagon
+
+
+def oct_profile(r_flat: float) -> list[list[float]]:
+    """Regular 8-gon profile with flat facets perpendicular to ±X and ±Y."""
+    rv = r_flat / COS225
+    pts = []
+    for k in range(8):
+        ang = (k + 0.5) * (math.pi / 4.0)
+        pts.append([round(rv * math.cos(ang), 6), round(rv * math.sin(ang), 6)])
+    return pts
+
+
+def oct_annulus(g: Graph, id_: str, r_flat_in_bot, r_flat_out_bot, r_flat_in_top, r_flat_out_top, z0, z1):
+    """Flat-faceted watertight hollow tapered octagonal wall shell aligned with ±X and ±Y."""
+    k = 1.0 / COS225
+    sec = [
+        [r_flat_in_bot * k, z0],
+        [r_flat_out_bot * k, z0],
+        [r_flat_out_top * k, z1],
+        [r_flat_in_top * k, z1],
+        [r_flat_in_bot * k, z0],
+    ]
+    g.n(f"{id_}_rev", "revolve", profile=sec, sides=8)
+    g.xf(id_, f"{id_}_rev", r=[0, 0, math.pi / 8.0])
+    return id_
+
+
+def oct_frustum(g: Graph, id_: str, r_flat_bot, r_flat_top, z0, z1):
+    """Flat-faceted watertight solid tapered octagonal prism aligned with ±X and ±Y."""
+    k = 1.0 / COS225
+    sec = [
+        [0.0, z0],
+        [r_flat_bot * k, z0],
+        [r_flat_top * k, z1],
+        [0.0, z1],
+    ]
+    g.n(f"{id_}_rev", "revolve", profile=sec, sides=8)
+    g.xf(id_, f"{id_}_rev", r=[0, 0, math.pi / 8.0])
+    return id_
+
+
+def make_arch_cutter(g: Graph, cid: str, width: float, depth: float, rect_h: float, center_xy, z_base):
+    """Canonical Y-facing extruded watertight arched opening cutter (odd n_arc -> 100% manifold!)."""
+    r = width * 0.5
+    n_arc = 9
+    pts = [[-r, 0.0], [r, 0.0], [r, rect_h]]
+    for k in range(1, n_arc):
+        ang = math.pi * k / n_arc
+        pts.append([round(r * math.cos(ang), 6), round(rect_h + r * math.sin(ang), 6)])
+    pts.append([-r, rect_h])
+    g.n(f"{cid}_ext", "extrude", profile=pts, depth=depth)
+    g.xf(cid, f"{cid}_ext", r=[math.pi * 0.5, 0, 0], t=[center_xy[0], center_xy[1] + depth * 0.5, z_base])
+    return cid
+
+
+def cut_openings(g: Graph, base_id: str, cutters: list[str], out_id: str) -> str:
+    cur = base_id
+    for idx, cid in enumerate(cutters):
+        nxt = out_id if idx == len(cutters) - 1 else f"{out_id}_c{idx}"
+        g.n(nxt, "meshBoolean", [cur, cid], operation="difference")
+        cur = nxt
+    return out_id
+
+
+def rot_box(g: Graph, id_: str, size, center_xy, z_center, yaw: float) -> str:
+    """Create a box of `size` centered at origin, rotate by `yaw` around Z, and translate."""
+    g.box(f"{id_}_raw", size, [0.0, 0.0, 0.0])
+    g.xf(id_, f"{id_}_raw", r=[0.0, 0.0, yaw], t=[center_xy[0], center_xy[1], z_center])
+    return id_
+
+
+def build_windmill(kit: Kit) -> None:
+    g = Graph()
+    controls = {
+        "width": control(6.4, 5.8, 7.2),   # octagonal stone base flat-to-flat diameter
+        "length": control(4.2, 3.8, 4.8),  # gallery stage elevation
+        "height": control(9.6, 8.8, 10.6), # top of shingled smock tower (cap curb base)
+    }
+
+    W = C("width")
+    Z_GAL = C("length")
+    H = C("height")
+
+    R_base = g.let("R_base", W * 0.5)               # 3.20 m flat radius
+    R_base_top = g.let("R_base_top", R_base - 0.16) # subtle masonry batter (3.04 m)
+    wt_base = 0.48
+    plinth_h = 0.44
+    z_base0 = plinth_h + BUTT
+    z_base1 = Z_GAL
+    gal_h = 0.24
+    z_gal0 = g.let("z_gal0", z_base1 + BUTT)
+    z_gal1 = g.let("z_gal1", z_gal0 + gal_h)
+    z_smock0 = g.let("z_smock0", z_gal1 + BUTT)
+    z_smock1 = H
+
+    R_gal = g.let("R_gal", R_base_top + 1.04)       # 4.08 m cantilevered gallery flat radius
+    R_smock_bot = g.let("R_smock_bot", R_base_top - 0.08)   # 2.96 m
+    R_smock_top = g.let("R_smock_top", R_base * 0.65)       # 2.08 m
+    wt_smock = 0.34
+
+    parts = []
+
+    # 1. Stepped octagonal coastal stone plinth + front (-Y) granite entrance steps
+    oct_frustum(g, "plinth_raw", R_base + 0.16, R_base + 0.12, 0.0, plinth_h)
+    g.mat("plinth_m", "plinth_raw", "chipped-limestone")
+    parts.append("plinth_m")
+
+    # Two granite entrance steps at South (-Y) portal
+    step_w = 2.08
+    g.box("step1", [step_w + 0.28, 0.46, 0.21], [0.0, -(R_base + 0.14) - BUTT - 0.36 - BUTT - 0.23, 0.105])
+    g.mat("step1_m", "step1", "limestone")
+    parts.append("step1_m")
+    g.box("step2", [step_w, 0.36, 0.42], [0.0, -(R_base + 0.14) - BUTT - 0.18, 0.21])
+    g.mat("step2_m", "step2", "limestone")
+    parts.append("step2_m")
+
+    # 2. Hollow battered octagonal stone lower base with REAL meshBoolean openings
+    oct_annulus(
+        g, "base_shell_raw",
+        R_base - wt_base, R_base,
+        R_base_top - wt_base, R_base_top,
+        z_base0, z_base1,
+    )
+
+    base_cutters = []
+    # South (-Y) arched cartway entrance portal
+    door_w = 1.48
+    door_rect_h = 1.65
+    make_arch_cutter(g, "cut_portal", door_w, 1.40, door_rect_h, [0.0, -R_base + 0.22], z_base0 - 0.02)
+    base_cutters.append("cut_portal")
+
+    # Three deep-reveal rectangular masonry windows (East +X, West -X, North +Y)
+    win_w, win_h = 0.92, 1.24
+    win_z = z_base0 + 1.15
+    g.box("cut_bw_e", [1.40, win_w, win_h], [R_base - 0.22, 0.0, win_z + win_h * 0.5])
+    g.box("cut_bw_w", [1.40, win_w, win_h], [-(R_base - 0.22), 0.0, win_z + win_h * 0.5])
+    g.box("cut_bw_n", [win_w, 1.40, win_h], [0.0, R_base - 0.22, win_z + win_h * 0.5])
+    base_cutters.extend(["cut_bw_e", "cut_bw_w", "cut_bw_n"])
+
+    cut_openings(g, "base_shell_raw", base_cutters, "base_shell_cut")
+    g.mat("base_shell_m", "base_shell_cut", "stone")
+    parts.append("base_shell_m")
+
+    # Recessed oak cartway door inside South arched portal (4 mm clear of stone jambs!)
+    door_r = door_w * 0.5 - 0.008
+    n_arc = 9
+    dpts = [[-door_r, 0.0], [door_r, 0.0], [door_r, door_rect_h]]
+    for k in range(1, n_arc):
+        ang = math.pi * k / n_arc
+        dpts.append([round(door_r * math.cos(ang), 6), round(door_rect_h + door_r * math.sin(ang), 6)])
+    dpts.append([-door_r, door_rect_h])
+    g.n("portal_door_ext", "extrude", profile=dpts, depth=0.07)
+    g.xf("portal_door", "portal_door_ext", r=[math.pi * 0.5, 0, 0], t=[0.0, -R_base + 0.30, z_base0 + BUTT])
+    g.mat("portal_door_m", "portal_door", "timber")
+    parts.append("portal_door_m")
+
+    # Recessed clear glass panes inside lower masonry windows (1.5 mm gap -> 0 clips & <= 3 mm audit connectivity!)
+    g_pad = 0.0015
+    for wid, sz, pos in [
+        ("gl_bw_e", [0.025, win_w - 2 * g_pad, win_h - 2 * g_pad], [R_base - 0.28, 0.0, win_z + win_h * 0.5]),
+        ("gl_bw_w", [0.025, win_w - 2 * g_pad, win_h - 2 * g_pad], [-(R_base - 0.28), 0.0, win_z + win_h * 0.5]),
+        ("gl_bw_n", [win_w - 2 * g_pad, 0.025, win_h - 2 * g_pad], [0.0, R_base - 0.28, win_z + win_h * 0.5]),
+    ]:
+        g.box(wid, sz, pos)
+        g.mat(f"{wid}_m", wid, "glass")
+        parts.append(f"{wid}_m")
+
+    # 2b. Dressed limestone corner quoins climbing all 8 outer corners of the battered stone base
+    # Alternating long (0.30 m) / short (0.18 m) blocks, seated BUTT proud of the wall at each course base.
+    n_quoin_courses = 10
+    quoin_t = 0.045
+    quoin_gap = 0.014
+    base_h_expr = g.let("base_h", z_base1 - z_base0)
+    q_span_h = g.let("q_span_h", base_h_expr - 0.20)
+    q_step_h = g.let("q_step_h", q_span_h / n_quoin_courses)
+    q_blk_h = g.let("q_blk_h", q_step_h - quoin_gap)
+
+    for c in range(n_quoin_courses):
+        frac_c = (0.02 + c * (1.0 / n_quoin_courses)) * (1.0 - 0.20 / 3.76)  # approximate for batter
+        z_c0 = z_base0 + 0.02 + q_step_h * c
+        z_c_mid = z_c0 + q_blk_h * 0.5
+        # Exact flat radius of battered wall at z_c0 (widest point of this course)
+        t_bat = (z_c0 - z_base0) / base_h_expr
+        R_c = R_base + (R_base_top - R_base) * t_bat
+        r_out = R_c + BUTT + quoin_t * 0.5
+        half_edge = R_c * TAN225
+
+        len_a = 0.30 if (c % 2 == 0) else 0.18
+        len_b = 0.18 if (c % 2 == 0) else 0.30
+
+        for k in range(8):
+            # Corner k sits between face f_a = k (at +half_edge) and face f_b = (k+1)%8 (at -half_edge)
+            f_a = k
+            f_b = (k + 1) % 8
+            ang_a = f_a * (math.pi / 4.0)
+            ang_b = f_b * (math.pi / 4.0)
+
+            # Wing A on face f_a, inset 0.003 m from corner vertex so wings A & B never touch
+            u_a = half_edge - 0.003 - len_a * 0.5
+            cx_a = r_out * math.cos(ang_a) - u_a * math.sin(ang_a)
+            cy_a = r_out * math.sin(ang_a) + u_a * math.cos(ang_a)
+            qa_id = f"quoin_c{c}_k{k}_a"
+            rot_box(g, qa_id, [quoin_t, len_a, q_blk_h], [cx_a, cy_a], z_c_mid, ang_a)
+            g.mat(f"{qa_id}_m", qa_id, "limestone")
+            parts.append(f"{qa_id}_m")
+
+            # Wing B on face f_b
+            u_b = -(half_edge - 0.003 - len_b * 0.5)
+            cx_b = r_out * math.cos(ang_b) - u_b * math.sin(ang_b)
+            cy_b = r_out * math.sin(ang_b) + u_b * math.cos(ang_b)
+            qb_id = f"quoin_c{c}_k{k}_b"
+            rot_box(g, qb_id, [quoin_t, len_b, q_blk_h], [cx_b, cy_b], z_c_mid, ang_b)
+            g.mat(f"{qb_id}_m", qb_id, "limestone")
+            parts.append(f"{qb_id}_m")
+
+    # 3. Cantilevered octagonal timber reefing stage gallery (`R_gal = R_base_top + 1.04`)
+    oct_frustum(g, "gal_deck_raw", R_gal, R_gal, z_gal0, z_gal1)
+    g.mat("gal_deck_m", "gal_deck_raw", "timber")
+    parts.append("gal_deck_m")
+
+    # Crisp octagonal perimeter rim fascia boards (`timber` slot)
+    fascia_t = 0.055
+    fascia_h = gal_h + 0.06
+    z_fascia_mid = z_gal1 - fascia_h * 0.5
+    r_fascia = R_gal + BUTT + fascia_t * 0.5
+    fascia_len = g.let("fascia_len", 2.0 * R_gal * TAN225 - 0.012)
+    for f in range(8):
+        ang_f = f * (math.pi / 4.0)
+        fx = r_fascia * math.cos(ang_f)
+        fy = r_fascia * math.sin(ang_f)
+        fid = f"gal_fascia_{f}"
+        rot_box(g, fid, [fascia_t, fascia_len, fascia_h], [fx, fy], z_fascia_mid, ang_f)
+        g.mat(f"{fid}_m", fid, "timber")
+        parts.append(f"{fid}_m")
+
+    # 3b. 8 pairs (= 16) of diagonal timber raking struts bracing the cantilevered gallery deck
+    strut_r = 0.062
+    strut_dz = 1.08
+    strut_ang_off = 0.115  # radians from corner vertex -> clear of quoins, windows, and south portal
+    delta_f = math.pi / 8.0 - strut_ang_off  # angle from adjacent face normal
+    cos_df = math.cos(delta_f)
+    # Approximate strut tilt for end-cap clearance (dr ~ 0.90, dz ~ 1.08 -> sin_t ~ 0.64, cos_t ~ 0.77)
+    sin_t_s = 0.66
+    cos_t_s = 0.78
+
+    z_strut_bot = g.let("z_strut_bot", z_gal0 - strut_dz)
+    t_strut_bot = g.let("t_strut_bot", (z_strut_bot - z_base0) / base_h_expr)
+    R_wall_strut = g.let("R_wall_strut", R_base + (R_base_top - R_base) * t_strut_bot)
+    r_strut_a = g.let("r_strut_a", (R_wall_strut + strut_r * 0.65 + BUTT) / cos_df)
+    r_strut_b = g.let("r_strut_b", (R_gal - 0.14) / cos_df)
+    z_strut_top = g.let("z_strut_top", z_gal0 - BUTT - strut_r * sin_t_s + 0.0075)
+
+    for k in range(8):
+        ang_v = (k + 0.5) * (math.pi / 4.0)
+        for s_idx, side in enumerate((-1.0, 1.0)):
+            ang = ang_v + side * strut_ang_off
+            ca, sa = math.cos(ang), math.sin(ang)
+            sid = f"gal_strut_k{k}_s{s_idx}"
+            g.rod(
+                sid,
+                [r_strut_a * ca, r_strut_a * sa, z_strut_bot],
+                [r_strut_b * ca, r_strut_b * sa, z_strut_top],
+                strut_r,
+                sides=6,
+            )
+            g.mat(f"{sid}_m", sid, "timber")
+            parts.append(f"{sid}_m")
+
+    # 3c. Octagonal X-braced timber gallery balustrades (`z_gal1 + BUTT .. z_gal1 + 1.05`)
+    R_rail = g.let("R_rail", R_gal - 0.12)
+    R_rail_v = g.let("R_rail_v", R_rail / COS225)
+    post_r = 0.068
+    z_post0 = g.let("z_post0", z_gal1 + BUTT)
+    z_post1 = g.let("z_post1", z_gal1 + 1.05)
+
+    # 8 chamfered corner newel posts + caps
+    for k in range(8):
+        ang_v = (k + 0.5) * (math.pi / 4.0)
+        px = R_rail_v * math.cos(ang_v)
+        py = R_rail_v * math.sin(ang_v)
+        pid = f"bal_post_{k}"
+        g.rod(pid, [px, py, z_post0], [px, py, z_post1], post_r, sides=8)
+        g.mat(f"{pid}_m", pid, "timber")
+        parts.append(f"{pid}_m")
+
+        cid = f"bal_cap_{k}"
+        g.rod(cid, [px, py, z_post1 + BUTT], [px, py, z_post1 + 0.045], post_r + 0.018, sides=8)
+        g.mat(f"{cid}_m", cid, "timber")
+        parts.append(f"{cid}_m")
+
+    # Top handrails, bottom sill rails, and offset diagonal X-braces on bays f = 1..7 (f = 0 East is stair landing!)
+    L_bay = g.let("L_bay", 2.0 * R_rail * TAN225 - 0.138)
+    z_top_rail = g.let("z_top_rail", z_gal1 + 0.97)
+    z_bot_rail = g.let("z_bot_rail", z_gal1 + 0.13)
+    xb_r = 0.022
+    # Vertical clear endpoints for X-braces between bottom rail top (z_bot_rail + 0.032) and top rail bottom (z_top_rail - 0.036)
+    z_xb0 = g.let("z_xb0", z_bot_rail + 0.032 + BUTT + xb_r * 0.95)
+    z_xb1 = g.let("z_xb1", z_top_rail - 0.036 - BUTT - xb_r * 0.95)
+    u_xb = g.let("u_xb", L_bay * 0.45)
+
+    for f in range(1, 8):
+        ang_f = f * (math.pi / 4.0)
+        cf, sf = math.cos(ang_f), math.sin(ang_f)
+        mx = R_rail * cf
+        my = R_rail * sf
+
+        tr_id = f"bal_top_{f}"
+        rot_box(g, tr_id, [0.092, L_bay, 0.072], [mx, my], z_top_rail, ang_f)
+        g.mat(f"{tr_id}_m", tr_id, "timber")
+        parts.append(f"{tr_id}_m")
+
+        br_id = f"bal_bot_{f}"
+        rot_box(g, br_id, [0.082, L_bay, 0.064], [mx, my], z_bot_rail, ang_f)
+        g.mat(f"{br_id}_m", br_id, "timber")
+        parts.append(f"{br_id}_m")
+
+        # Two diagonal X-braces offset radially by ±0.026 m so they clear each other by > 8 mm at crossing!
+        for d_idx, (r_off, u_sign) in enumerate(((-0.026, 1.0), (0.026, -1.0))):
+            r_d = R_rail + r_off
+            ax = r_d * cf - (-u_sign * u_xb) * sf
+            ay = r_d * sf + (-u_sign * u_xb) * cf
+            bx = r_d * cf - (u_sign * u_xb) * sf
+            by = r_d * sf + (u_sign * u_xb) * cf
+            xid = f"bal_xb_{f}_{d_idx}"
+            g.rod(xid, [ax, ay, z_xb0], [bx, by, z_xb1], xb_r, sides=6)
+            g.mat(f"{xid}_m", xid, "timber")
+            parts.append(f"{xid}_m")
+
+    # 3d. Exterior timber access staircase on the East (+X) flank (f = 0)
+    stair_w = 1.04
+    stringer_t = 0.075
+    stringer_d = 0.24
+    stair_run = 3.10
+    x_st_top = g.let("x_st_top", R_gal + BUTT + fascia_t + BUTT)
+    x_st_bot = g.let("x_st_bot", x_st_top + stair_run)
+    pad_h = 0.06
+
+    # Ground pads at z = 0 .. pad_h
+    for s_idx, side in enumerate((-1.0, 1.0)):
+        sy = side * (stair_w * 0.5)
+        pad_id = f"stair_pad_{s_idx}"
+        g.box(pad_id, [0.42, 0.24, pad_h], [x_st_bot - 0.14, sy, pad_h * 0.5])
+        g.mat(f"{pad_id}_m", pad_id, "limestone")
+        parts.append(f"{pad_id}_m")
+
+        # Extruded sloped stringer profile in X-Z plane (exact horizontal bottom at pad_h + BUTT, vertical top at x_st_top)
+        z_s0 = pad_h + BUTT
+        z_s1 = z_gal1
+        str_pts = [
+            [x_st_bot, z_s0],
+            [x_st_bot - 0.28, z_s0],
+            [x_st_top, z_s1 - stringer_d],
+            [x_st_top, z_s1],
+            [x_st_top + 0.08, z_s1],
+            [x_st_bot, z_s0 + stringer_d],
+        ]
+        st_ext = f"stair_str_ext_{s_idx}"
+        st_id = f"stair_str_{s_idx}"
+        g.n(st_ext, "extrude", profile=str_pts, depth=stringer_t)
+        g.xf(st_id, st_ext, r=[math.pi * 0.5, 0.0, 0.0], t=[0.0, sy + stringer_t * 0.5, 0.0])
+        g.mat(f"{st_id}_m", st_id, "timber")
+        parts.append(f"{st_id}_m")
+
+        # 4 vertical handrail posts seated BUTT on top edge of stringer + sloped handrail
+        n_sposts = 4
+        post_h_st = 0.88
+        st_slope = (z_s1 - (z_s0 + stringer_d)) / (stair_run - 0.08)
+        post_half_rise = 0.034 * st_slope
+        for p_idx in range(n_sposts):
+            frac = p_idx / (n_sposts - 1)
+            px_s = x_st_bot - 0.12 - frac * (stair_run - 0.24)
+            # Top edge of stringer at px_s: lift by post_half_rise so uphill corner clears stringer by BUTT
+            t_edge = (x_st_bot - px_s) / (stair_run - 0.08)
+            z_edge = (z_s0 + stringer_d) + (z_s1 - (z_s0 + stringer_d)) * t_edge + post_half_rise
+            sp_id = f"stair_post_{s_idx}_{p_idx}"
+            g.box(sp_id, [0.068, 0.068, post_h_st], [px_s, sy, z_edge + BUTT + post_h_st * 0.5])
+            g.mat(f"{sp_id}_m", sp_id, "timber")
+            parts.append(f"{sp_id}_m")
+
+        # Sloped handrail connecting tops of posts (extruded X-Z profile, BUTT above post uphill corner)
+        hr_h = 0.065
+        hr_t = 0.075
+        px_b = x_st_bot - 0.06
+        px_t = x_st_top + 0.06
+        t_b = (x_st_bot - px_b) / (stair_run - 0.08)
+        t_t = (x_st_bot - px_t) / (stair_run - 0.08)
+        z_hr_b = (z_s0 + stringer_d) + (z_s1 - (z_s0 + stringer_d)) * t_b + post_half_rise + BUTT + post_h_st + post_half_rise + BUTT
+        z_hr_t = (z_s0 + stringer_d) + (z_s1 - (z_s0 + stringer_d)) * t_t + post_half_rise + BUTT + post_h_st + post_half_rise + BUTT
+        hr_pts = [
+            [px_b, z_hr_b],
+            [px_t, z_hr_t],
+            [px_t, z_hr_t + hr_h],
+            [px_b, z_hr_b + hr_h],
+        ]
+        hr_ext = f"stair_hr_ext_{s_idx}"
+        hr_id = f"stair_hr_{s_idx}"
+        g.n(hr_ext, "extrude", profile=hr_pts, depth=hr_t)
+        g.xf(hr_id, hr_ext, r=[math.pi * 0.5, 0.0, 0.0], t=[0.0, sy + hr_t * 0.5, 0.0])
+        g.mat(f"{hr_id}_m", hr_id, "timber")
+        parts.append(f"{hr_id}_m")
+
+    # 14 individual horizontal timber treads (`BUTT`-clear between stringers!)
+    n_treads = 14
+    tread_w = stair_w - stringer_t - 2.0 * BUTT
+    tread_d = 0.24
+    tread_h = 0.044
+    for i in range(n_treads):
+        frac = (i + 1) / (n_treads + 1)
+        tx = x_st_bot - 0.14 - frac * (stair_run - 0.20)
+        tz = (pad_h + 0.12) + frac * (z_gal1 - (pad_h + 0.12))
+        tid = f"stair_tread_{i}"
+        g.box(tid, [tread_d, tread_w, tread_h], [tx, 0.0, tz])
+        g.mat(f"{tid}_m", tid, "timber")
+        parts.append(f"{tid}_m")
+
+    # 4. Hollow tapered octagonal shingled smock tower with REAL meshBoolean upper windows
+    oct_annulus(
+        g, "smock_shell_raw",
+        R_smock_bot - wt_smock, R_smock_bot,
+        R_smock_top - wt_smock, R_smock_top,
+        z_smock0, z_smock1,
+    )
+
+    smock_h = g.let("smock_h", z_smock1 - z_smock0)
+    uw_w, uw_h = 0.80, 1.06
+    uw_z = g.let("uw_z", z_smock0 + smock_h * 0.44)
+    R_mid = g.let("R_mid", R_smock_bot + (R_smock_top - R_smock_bot) * 0.48)
+
+    g.box("cut_uw_s", [uw_w, 1.20, uw_h], [0.0, -R_mid + 0.14, uw_z])
+    g.box("cut_uw_n", [uw_w, 1.20, uw_h], [0.0, R_mid - 0.14, uw_z])
+    g.box("cut_uw_e", [1.20, uw_w, uw_h], [R_mid - 0.14, 0.0, uw_z])
+    g.box("cut_uw_w", [1.20, uw_w, uw_h], [-R_mid + 0.14, 0.0, uw_z])
+
+    cut_openings(g, "smock_shell_raw", ["cut_uw_s", "cut_uw_n", "cut_uw_e", "cut_uw_w"], "smock_shell_cut")
+    g.mat("smock_shell_m", "smock_shell_cut", "timber")
+    parts.append("smock_shell_m")
+
+    # Recessed upper clear glazing panes (1.5 mm gap -> 0 clips & <= 3 mm audit connectivity!)
+    for wid, sz, pos in [
+        ("gl_uw_s", [uw_w - 0.003, 0.025, uw_h - 0.003], [0.0, -(R_mid - 0.22), uw_z]),
+        ("gl_uw_n", [uw_w - 0.003, 0.025, uw_h - 0.003], [0.0, R_mid - 0.22, uw_z]),
+        ("gl_uw_e", [0.025, uw_w - 0.003, uw_h - 0.003], [R_mid - 0.22, 0.0, uw_z]),
+        ("gl_uw_w", [0.025, uw_w - 0.003, uw_h - 0.003], [-(R_mid - 0.22), 0.0, uw_z]),
+    ]:
+        g.box(wid, sz, pos)
+        g.mat(f"{wid}_m", wid, "glass")
+        parts.append(f"{wid}_m")
+
+    # 5. Octagonal cap curb ring + simple tapered octagonal cap block (evolves in R2/R3 into SDS boat cap + sails!)
+    z_cap0 = g.let("z_cap0", z_smock1 + BUTT)
+    z_cap1 = g.let("z_cap1", z_cap0 + 0.24)
+    oct_frustum(g, "cap_curb_raw", R_smock_top + 0.18, R_smock_top + 0.18, z_cap0, z_cap1)
+    g.mat("cap_curb_m", "cap_curb_raw", "limestone")
+    parts.append("cap_curb_m")
+
+    z_dome0 = g.let("z_dome0", z_cap1 + BUTT)
+    z_dome1 = g.let("z_dome1", z_dome0 + 1.95)
+    oct_frustum(g, "cap_body_raw", R_smock_top + 0.12, R_smock_top * 0.42, z_dome0, z_dome1)
+    g.mat("cap_body_m", "cap_body_raw", "slate")
+    parts.append("cap_body_m")
+
+    # Simple ridge cap plate on top of dome
+    oct_frustum(g, "cap_top_raw", R_smock_top * 0.44, R_smock_top * 0.16, z_dome1 + BUTT, z_dome1 + 0.28)
+    g.mat("cap_top_m", "cap_top_raw", "patina")
+    parts.append("cap_top_m")
+
+    g.join("windmill", *parts)
+    ports = {
+        "base": port([0, 0, 0], [0, 0, -1], "footing"),
+        "front": port([0, -R_base, 0], [0, -1, 0], "facade"),
+    }
+    kit.module("smock-windmill", controls, g, "windmill", ports)
+
+
+def main() -> None:
+    kit = Kit(OUT_ROOT, "recipes/site/coevolution", "site-coevolution")
+    build_windmill(kit)
+    kit.close()
+    print("Built smock-windmill (Gen 1 — Cantilevered Gallery, X-Braced Balustrades, East Staircase & Corner Quoins)")
+
+
+if __name__ == "__main__":
+    main()

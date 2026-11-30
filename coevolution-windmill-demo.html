@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Bidirectional Co-Evolution · Smock Windmill (Gemini 4 Neon Low) Pure Clay Tech Demo</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #121418;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Helvetica Neue", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    #caption {
+      position: fixed;
+      left: 56px;
+      bottom: 46px;
+      pointer-events: none;
+      z-index: 10;
+      opacity: 0;
+      transition: none;
+      text-shadow: 0 2px 16px rgba(10, 12, 16, 0.92), 0 1px 4px rgba(10, 12, 16, 0.85);
+    }
+    #cap-kicker {
+      font-family: "SF Mono", ui-monospace, Menlo, monospace;
+      font-size: 13px;
+      font-weight: 500;
+      letter-spacing: 0.22em;
+      text-transform: uppercase;
+      color: rgba(236, 232, 224, 0.58);
+      margin-bottom: 6px;
+    }
+    #cap-title {
+      font-size: 24px;
+      font-weight: 400;
+      letter-spacing: 0.04em;
+      color: rgba(246, 244, 239, 0.92);
+      line-height: 1.18;
+    }
+    #fade {
+      position: fixed;
+      inset: 0;
+      background: #101216;
+      pointer-events: none;
+      z-index: 20;
+      opacity: 1;
+    }
+  </style>
+</head>
+<body>
+  <div id="caption">
+    <div id="cap-kicker"></div>
+    <div id="cap-title"></div>
+  </div>
+  <div id="fade"></div>
+  <script type="module" src="/src/coevolution/windmill_demo.ts"></script>
+</body>
+</html>

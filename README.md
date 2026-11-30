@@ -1,0 +1,157 @@
+# Co-Evolution
+
+**Bidirectional paint-to-geometry 3D co-evolution across arbitrary asset domains.**
+
+Co-Evolution pairs calibrated multi-view painting and homography registration with metric depth (`MapAnything`), `InstanceRecon` $N=4$ colored TSDF + non-coarsening Marching Cubes isosurface refinement, Next-Best-View (NBV) adaptive camera planning, local Meta `SAM 3` domain-aware semantic lifting, watertight `manifold3d` CSG sculpting, `CoACD` + `MuJoCo` concave structural physics audits, and conformal `xatlas` + float32 sparse Screened-Poisson UV baking.
+
+> **Using with an AI coding agent?** Point your agent to this repo with [`llms.txt`](llms.txt) or [`SKILL.md`](SKILL.md) — or simply say *"use coevolution: https://github.com/wrong-nebula/coevolution"*. The unified CLI (`python3 coevolution/cli.py doctor`) auto-detects local backends and verifies the full stack at `$0`.
+
+![Grisons Alpine Chapel — Multi-view calibrated paint, Gen 0 to Gen 1 sculpted clay, and Co-Evolution pipeline overview](docs/assets/hero_chapel_evolution.png)
+
+---
+
+## How the Loop Works
+
+```text
+Coarse Blockout (Gen N)
+  └─ Calibrated Multi-View Capture + Next-Best-View (NBV) Camera Planning
+       └─ Multi-View Paint + Homography / Flow Sub-Pixel Registration
+            ├─ Metric 3D Signal (MapAnything Metric Depth + MoGe Normals)
+            ├─ InstanceRecon N=4 Colored TSDF + Marching Cubes + Local SAM 3
+            ├─ Watertight Universal Sculptor (manifold3d CSG + Mesh Booleans)
+            ├─ WorldMemory Morton Clearance Gate + CoACD / MuJoCo Concave Physics
+            └─ xatlas Conformal UVs + Float32 Sparse Screened-Poisson Bake
+                 └─ Verified Asset (Gen N+1) + Machine-Readable certificate.json
+```
+
+---
+
+## Geometry & Paint Co-Evolution
+
+A single autonomous sculpting round driven by calibrated depth residuals, surface normals, and MuJoCo contact checks transforms a plain parametric blockout into articulated Alpine stone architecture — adding the bell tower, cross finial, porch canopy, stepped plinth, and window reveals.
+
+![Grisons Alpine Chapel clay geometry evolution from Gen 0 to Gen 1](docs/assets/fig_clay_gen0_gen1.png)
+
+Across subsequent generations, painted ornament is promoted into real 3D geometry while multi-view paint refines stone masonry, weathered slate, and timber joinery without silhouette drift.
+
+![Geometry and multi-view paint co-evolution across Gen 0, Gen 1, and Gen 2](docs/assets/v3_loop_gen0_1_2_geometry_and_paint.png)
+
+<details>
+<summary><strong>Gen 5 — Final 4-Corner Multi-View Paint Grid</strong></summary>
+<br />
+
+![Gen 5 calibrated 4-corner painted grid](docs/assets/v3_loop_gen5_painted_grid.png)
+
+</details>
+
+---
+
+## InstanceRecon ($N=4$ Colored TSDF) + Local SAM 3
+
+`coevolution/instancerecon_volumes.py` and `coevolution/sam3_masks.py` lift per-view semantic masks into clean, separated 3D architectural volumes:
+
+1. **Local Meta `SAM 3` mask extraction** — Appendix-B score, area, and `>70%` nested containment filtering with a `0.24` whole-building non-structural area guard.
+2. **Multi-view 2D → 3D lifting** — calibrated reprojection matching across views with depth-jump unassigned borders (`tau = 0.08 m`).
+3. **Exact proximity-weighted $N=4$ graph coloring** — solved globally via SciPy HiGHS MILP so neighboring protrusions occupy distinct TSDF volumes.
+4. **Per-volume colored TSDF + `5 cm` shifted-seam refinement** — other-volume free-space carving preserves sharp architectural silhouettes and thin features like finials and canopies.
+
+### 3D Overhang Extraction ($N=4$ Colored TSDF)
+
+![InstanceRecon N=4 colored TSDF orthographic projection sheet with volume legend](docs/assets/fig_colored_tsdf.png)
+
+### Grounded 3D Semantic Proposals
+
+![InstanceRecon + SAM 3 grounded architectural proposals across 4 calibrated chapel views](docs/assets/fig_sam3_proposals.png)
+
+---
+
+## Quickstart
+
+### 1. Install, Verify & Benchmark (`$0`, Pure CPU)
+
+```bash
+pip install -r requirements.txt
+python3 coevolution/cli.py doctor
+python3 coevolution/cli.py test
+python3 coevolution/cli.py bench   # $0 5-domain synthetic GT judge (architecture, mechanical, concave_interior, organic_rock, vehicle)
+```
+
+### 2. Run InstanceRecon + Local SAM 3 on Calibrated Views
+
+```bash
+# Optional: extract local SAM 3 per-view semantic masks ($0 local MPS/CUDA)
+# Supports --domain architecture|mechanical|concave_interior|organic_rock|vehicle|generic
+python3 coevolution/cli.py sam3 \
+  --views-dir <gen_dir>/views \
+  --domain architecture \
+  --out <out_dir>/sam3_masks.npz
+
+# N=4 colored TSDF + non-coarsening Marching Cubes visual hull extraction
+python3 coevolution/cli.py hull \
+  --views-dir <gen_dir>/views \
+  --out-dir <out_dir>/vh \
+  --sam3-masks <out_dir>/sam3_masks.npz
+
+# Grounded semantic proposal discovery (compatible with local_mapanything.py --mode guides)
+python3 coevolution/cli.py proposals \
+  --views-dir <gen_dir>/views \
+  --out-dir <out_dir>/proposals \
+  --sam3-masks <out_dir>/sam3_masks.npz
+```
+
+### 3. Unified Offline DAG & Certificate (`$0`)
+
+```bash
+bash coevolution/setup_mapanything_env.sh   # one-time Apache-2.0 MapAnything weights (~6.5 GB)
+python3 coevolution/cli.py pipeline --views-dir <gen_dir>/views --glb <blockout.glb> --domain architecture
+python3 coevolution/cli.py offline-v3 --views-dir <gen_dir>/views --glb <blockout.glb>
+```
+
+---
+
+## For AI Agents
+
+- **[`llms.txt`](llms.txt)** — Machine-readable reference (CLI contracts, data schemas, coordinate conventions, cost guardrails, and engineering limits).
+- **[`SKILL.md`](SKILL.md)** — Drop-in Agent Skill instructions for Claude Code, OpenCode, and compatible harnesses.
+- **[`coevolution/cli.py`](coevolution/cli.py)** — Unified entrypoint (`doctor`, `test`, `bench`, `pipeline`, `sam3`, `hull`, `proposals`, `depth`, `bake`, `offline-v3`) with `$0` offline defaults.
+
+---
+
+## Repository Structure
+
+```text
+llms.txt                     # Machine-readable agent index & CLI/data contracts
+SKILL.md                     # Drop-in agent skill specification
+coevolution/
+  cli.py                     # Unified agent & human CLI dispatcher
+  paths.py / paths.mjs       # Zero-hardcoded-path environment & tool resolver
+  pipeline.py                # Unified ClosedLoopController, offline DAG & certificate.json
+  instancerecon_volumes.py   # Multi-view mask lifting, HiGHS MILP N=4 coloring, colored TSDF & Marching Cubes
+  nbv_planner.py             # Next-Best-View adaptive camera planner
+  sculpt_backend.py          # Universal watertight manifold3d CSG & mesh boolean sculptor
+  sam3_masks.py              # Standalone local SAM 3 mask CLI (6 domain presets + whole-asset FP guard)
+  paint_registration.py      # Coarse-to-fine similarity + ECC homography + DIS optical flow registration
+  bake_v2_mrf_poisson.py     # Conformal xatlas UVs + float32 sparse Screened-Poisson UV baker
+  mujoco_support_audit.py    # CoACD concave decomposition + MuJoCo 6-DOF gravity & cantilever physics audit
+  world_memory.py            # Morton 3D occupancy & RESERVED_CLEAR collision memory
+  bench_multidomain_gt.py    # Bundled $0 5-domain synthetic ground-truth benchmark
+  visual_hull_3d.py          # 3D visual hull CLI (--backend instancerecon --num-volumes 4 --fine-refine)
+  discover_proposals.py      # Grounded 3D proposal discovery (--clustering instancerecon --sam3-masks)
+  local_mapanything.py       # Calibrated MapAnything metric depth, consistency & sculpting guides
+  agent_sculptor.py          # Autonomous parametric mesh sculptor
+  run_coevolution_v3.mjs     # End-to-end generation loop orchestrator
+  village_aerial/            # Multi-building alpine village generator & Fast-SDF GI baker
+  test_*.py                  # Pytest + Hypothesis unit, geometry, physics & parity test suites
+src/coevolution/             # Three.js / WebGL capture & geometry harness
+docs/assets/                 # Curated renders & pipeline figures
+```
+
+---
+
+## Companion Texturer
+
+For standalone multi-view PBR mesh texturing with view-aware atlases, silhouette bleed guarding, and real-time walkthroughs, see [**Potemkin3D**](https://github.com/wrong-nebula/potemkin3D).
+
+## License
+
+Apache-2.0

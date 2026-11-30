@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.env
+.env.*
+.venv/
+.venv-mapanything/
+__pycache__/
+*.pyc
+.pytest_cache/
+.hypothesis/
+.DS_Store
+public/coevolution*/
+public/village*/
+runs/
+*.mp4
+*.mov

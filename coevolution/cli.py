@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""Unified agent- and human-friendly CLI for Co-Evolution.
+
+Provides a single discoverable entrypoint (`python3 coevolution/cli.py <command>`)
+with sensible InstanceRecon defaults, environment diagnostics (`doctor`), and
+pure-CPU `$0` verification (`test`).
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+COEVO = Path(__file__).resolve().parent
+
+TEST_FILES = [
+    "coevolution/test_instancerecon_volumes.py",
+    "coevolution/test_mapanything_camera_math.py",
+    "coevolution/test_mapanything_pipeline.py",
+    "coevolution/test_paint_registration.py",
+    "coevolution/test_coevolution_v4_suite.py",
+]
+
+
+def _has_pkg(name: str) -> bool:
+    return importlib.util.find_spec(name) is not None
+
+
+def _resolve_mapanything_python() -> str:
+    env_py = os.environ.get("MAPANYTHING_PYTHON")
+    if env_py and Path(env_py).exists():
+        return env_py
+    venv_py = ROOT / ".venv-mapanything" / "bin" / "python"
+    if venv_py.exists():
+        return str(venv_py)
+    return sys.executable
+
+
+def _run(cmd: list[str], cwd: Path = ROOT) -> int:
+    proc = subprocess.run(cmd, cwd=str(cwd))
+    return proc.returncode
+
+
+def cmd_doctor(_args: argparse.Namespace) -> int:
+    conductor = Path(os.environ.get("CONDUCTOR_DIR", Path.home() / "conductor"))
+    sam3_ckpt = Path(os.environ.get("SAM3_CKPT", str(conductor / "sam3.pt")))
+    ma_py = _resolve_mapanything_python()
+    ma_ready = Path(ma_py).exists() and (ROOT / ".venv-mapanything" / "bin" / "python").exists()
+    info = {
+        "repoRoot": str(ROOT),
+        "python": sys.executable,
+        "pythonVersion": sys.version.split()[0],
+        "packages": {
+            pkg: _has_pkg(pkg)
+            for pkg in (
+                "numpy",
+                "scipy",
+                "PIL",
+                "cv2",
+                "trimesh",
+                "skimage",
+                "xatlas",
+                "manifold3d",
+                "coacd",
+                "mujoco",
+                "pytest",
+                "hypothesis",
+                "torch",
+            )
+        },
+        "tools": {
+            "node": shutil.which("node"),
+            "npm": shutil.which("npm"),
+            "uv": shutil.which("uv"),
+        },
+        "backends": {
+            "instancereconCpuReady": _has_pkg("numpy") and _has_pkg("scipy") and _has_pkg("PIL"),
+            "mapanythingPython": ma_py,
+            "mapanythingVenvPresent": ma_ready,
+            "sam3Checkpoint": str(sam3_ckpt),
+            "sam3CheckpointPresent": sam3_ckpt.exists(),
+        },
+        "apiKeysConfigured": {
+            "FAL_KEY": bool(os.environ.get("FAL_KEY")),
+            "OPENROUTER_API_KEY": bool(os.environ.get("OPENROUTER_API_KEY")),
+        },
+    }
+    print(json.dumps(info, indent=2))
+    return 0
+
+
+def cmd_test(args: argparse.Namespace) -> int:
+    py = _resolve_mapanything_python() if args.use_mapanything_venv else sys.executable
+    cmd = [py, "-m", "pytest", *TEST_FILES, "-q"]
+    return _run(cmd)
+
+
+def cmd_sam3(args: argparse.Namespace) -> int:
+    cmd = [
+        sys.executable,
+        str(COEVO / "sam3_masks.py"),
+        "--views-dir",
+        args.views_dir,
+        "--out",
+        args.out,
+        "--domain",
+        args.domain,
+        "--score-thr",
+        str(args.score_thr),
+    ]
+    if args.prompts:
+        cmd.extend(["--prompts", args.prompts])
+    if args.device:
+        cmd.extend(["--device", args.device])
+    return _run(cmd)
+
+
+def cmd_bench(args: argparse.Namespace) -> int:
+    cmd = [
+        sys.executable,
+        str(COEVO / "bench_multidomain_gt.py"),
+        "--grid-size",
+        str(args.grid_size),
+        "--fine-voxel",
+        str(args.fine_voxel),
+    ]
+    if args.out:
+        cmd.extend(["--out", args.out])
+    return _run(cmd)
+
+
+def cmd_pipeline(args: argparse.Namespace) -> int:
+    sys.path.insert(0, str(COEVO))
+    from pipeline import run_offline_dag
+
+    ops = json.loads(Path(args.ops).read_text()) if args.ops else []
+    views = json.loads(Path(args.views).read_text()).get("views", []) if args.views else []
+    wm = json.loads(Path(args.world_memory).read_text()) if args.world_memory else None
+    cert = run_offline_dag(
+        base_mesh_path=args.glb,
+        out_dir=args.out_dir,
+        sculpt_operations=ops,
+        existing_views=views,
+        world_memory=wm,
+        run_nbv=not args.no_nbv,
+        nbv_count=args.nbv_count,
+        run_physics_audit=args.physics,
+        domain=args.domain,
+    )
+    print(json.dumps(cert, indent=2))
+    return 0 if cert.get("passed") else 1
+
+
+def cmd_hull(args: argparse.Namespace) -> int:
+    cmd = [
+        sys.executable,
+        str(COEVO / "visual_hull_3d.py"),
+        "--views-dir",
+        args.views_dir,
+        "--out-dir",
+        args.out_dir,
+        "--backend",
+        args.backend,
+        "--num-volumes",
+        str(args.num_volumes),
+        "--grid",
+        str(args.grid),
+    ]
+    if args.fine_refine and args.backend == "instancerecon":
+        cmd.append("--fine-refine")
+    if args.sam3_masks:
+        cmd.extend(["--sam3-masks", args.sam3_masks])
+    return _run(cmd)
+
+
+def cmd_proposals(args: argparse.Namespace) -> int:
+    cmd = [
+        sys.executable,
+        str(COEVO / "discover_proposals.py"),
+        "--views-dir",
+        args.views_dir,
+        "--out-dir",
+        args.out_dir,
+        "--clustering",
+        args.clustering,
+        "--max-proposals",
+        str(args.max_proposals),
+    ]
+    if args.sam3_masks:
+        cmd.extend(["--sam3-masks", args.sam3_masks])
+    return _run(cmd)
+
+
+def cmd_depth(args: argparse.Namespace) -> int:
+    py = _resolve_mapanything_python()
+    cmd = [
+        py,
+        str(COEVO / "local_mapanything.py"),
+        "--mode",
+        args.mode,
+        "--views-dir",
+        args.views_dir,
+        "--conditioning",
+        args.conditioning,
+        "--device",
+        args.device,
+    ]
+    if args.proposals_dir:
+        cmd.extend(["--proposals-dir", args.proposals_dir])
+    if args.out_dir:
+        cmd.extend(["--out-dir", args.out_dir])
+    return _run(cmd)
+
+
+def cmd_bake(args: argparse.Namespace) -> int:
+    cmd = [
+        sys.executable,
+        str(COEVO / "bake_v2_mrf_poisson.py"),
+        "--glb",
+        args.glb,
+        "--views-dir",
+        args.views_dir,
+        "--out-dir",
+        args.out_dir,
+        "--atlas",
+        str(args.atlas),
+    ]
+    if args.details:
+        cmd.extend(["--details", args.details])
+    return _run(cmd)
+
+
+def cmd_offline_v3(args: argparse.Namespace) -> int:
+    cmd = [
+        "node",
+        str(COEVO / "run_coevolution_v3.mjs"),
+        "--offline-views",
+        args.views_dir,
+        "--conditioning",
+        args.conditioning,
+    ]
+    if args.out_dir:
+        cmd.extend(["--out", args.out_dir])
+    if args.glb:
+        cmd.extend(["--glb", args.glb])
+    if args.skip_depth:
+        cmd.append("--skip-depth")
+    return _run(cmd)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="coevolution",
+        description="Co-Evolution unified CLI (InstanceRecon N=4 TSDF, SAM 3, MapAnything, MRF+Poisson bake).",
+    )
+    sub = p.add_subparsers(dest="command", required=True)
+
+    s = sub.add_parser("doctor", help="Inspect Python packages, MapAnything venv, SAM 3 weights, and API keys ($0)")
+    s.set_defaults(func=cmd_doctor)
+
+    s = sub.add_parser("test", help="Run pure-CPU $0 pytest verification suite")
+    s.add_argument("--use-mapanything-venv", action="store_true", help="Run pytest inside .venv-mapanything if present")
+    s.set_defaults(func=cmd_test)
+
+    s = sub.add_parser("sam3", help="Extract local Meta SAM 3 per-view semantic masks ($0 local MPS/CPU)")
+    s.add_argument("--views-dir", required=True)
+    s.add_argument("--out", required=True)
+    s.add_argument("--domain", default="architecture", choices=["architecture", "mechanical", "concave_interior", "organic_rock", "vehicle", "generic"])
+    s.add_argument("--score-thr", type=float, default=0.4)
+    s.add_argument("--prompts", default="")
+    s.add_argument("--device", default="")
+    s.set_defaults(func=cmd_sam3)
+
+    s = sub.add_parser("bench", help="Run bundled $0 5-domain synthetic ground-truth benchmark & Proof Bar")
+    s.add_argument("--out", default="")
+    s.add_argument("--grid-size", type=int, default=96)
+    s.add_argument("--fine-voxel", type=float, default=0.04)
+    s.set_defaults(func=cmd_bench)
+
+    s = sub.add_parser("pipeline", help="Run unified $0 offline DAG (sculpt + clearance + NBV + optional CoACD physics + certificate.json)")
+    s.add_argument("--glb", required=True)
+    s.add_argument("--out-dir", required=True)
+    s.add_argument("--ops", default="", help="Optional JSON file of manifold3d sculpt operations")
+    s.add_argument("--views", default="", help="Optional views.json for NBV planning")
+    s.add_argument("--world-memory", default="", help="Optional world_memory.json for clearance checks")
+    s.add_argument("--domain", default="generic")
+    s.add_argument("--nbv-count", type=int, default=4)
+    s.add_argument("--no-nbv", action="store_true")
+    s.add_argument("--physics", action="store_true")
+    s.set_defaults(func=cmd_pipeline)
+
+    s = sub.add_parser("hull", help="Extract 3D overhang/concavity visual hull (defaults to InstanceRecon N=4 + 5cm refine)")
+    s.add_argument("--views-dir", required=True)
+    s.add_argument("--out-dir", required=True)
+    s.add_argument("--backend", choices=["instancerecon", "legacy"], default="instancerecon")
+    s.add_argument("--num-volumes", type=int, default=4)
+    s.add_argument("--grid", type=int, default=88)
+    s.add_argument("--no-fine-refine", dest="fine_refine", action="store_false", default=True)
+    s.add_argument("--sam3-masks", default="")
+    s.set_defaults(func=cmd_hull)
+
+    s = sub.add_parser("proposals", help="Discover 3D architectural sculpting proposals (defaults to InstanceRecon)")
+    s.add_argument("--views-dir", required=True)
+    s.add_argument("--out-dir", required=True)
+    s.add_argument("--clustering", choices=["instancerecon", "legacy"], default="instancerecon")
+    s.add_argument("--max-proposals", type=int, default=8)
+    s.add_argument("--sam3-masks", default="")
+    s.set_defaults(func=cmd_proposals)
+
+    s = sub.add_parser("depth", help="Run calibrated MapAnything multi-view metric depth or sculpting guides ($0 local)")
+    s.add_argument("--mode", choices=["views", "guides", "pose-free"], default="views")
+    s.add_argument("--views-dir", required=True)
+    s.add_argument("--proposals-dir", default="")
+    s.add_argument("--out-dir", default="")
+    s.add_argument("--conditioning", choices=["pose+depth", "pose-only"], default="pose+depth")
+    s.add_argument("--device", choices=["auto", "mps", "cpu"], default="auto")
+    s.set_defaults(func=cmd_depth)
+
+    s = sub.add_parser("bake", help="Multi-view MRF + Poisson UV albedo & height bake ($0 local)")
+    s.add_argument("--glb", required=True)
+    s.add_argument("--views-dir", required=True)
+    s.add_argument("--out-dir", required=True)
+    s.add_argument("--details", default="")
+    s.add_argument("--atlas", type=int, default=2048)
+    s.set_defaults(func=cmd_bake)
+
+    s = sub.add_parser("offline-v3", help="Run full $0 offline v3 perception + proposal + hull + bake pass on existing views")
+    s.add_argument("--views-dir", required=True)
+    s.add_argument("--out-dir", default="")
+    s.add_argument("--glb", default="")
+    s.add_argument("--conditioning", choices=["pose+depth", "pose-only"], default="pose+depth")
+    s.add_argument("--skip-depth", action="store_true")
+    s.set_defaults(func=cmd_offline_v3)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

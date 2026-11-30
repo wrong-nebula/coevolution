@@ -1,0 +1,656 @@
+#!/usr/bin/env python3
+"""Generation 2: Alpine Stone & Timber Watermill (`alpine-watermill`).
+
+Round 2/10 of the Bidirectional Paint-to-Geometry + MuJoCo 4.0 Co-Evolution marathon.
+
+Gen 0 seed (all preserved — true meshBoolean through-wall openings & hollow interior):
+  - Stepped stone foundation + recessed east wheel-race stone channel (`+X` flank)
+  - Thick 0.44 m stone ground storey with REAL `meshBoolean` through-wall arched mill doorway,
+    deep-reveal ground windows, and a stone axle bearing boss pocket on the `+X` wheel wall
+  - Slightly overhanging timber-framed upper granary storey with REAL `meshBoolean` through-wall
+    upper windows & wide upper sack-hoist loft doorway (`-Y` front!)
+  - Real hollow 2-storey interior (upper timber mill-floor visible through clear glazing!)
+  - Steep overhanging alpine Valser-slate gable roof
+
+Round 1 sculpting additions (macro tectonic frame & east flume trough):
+  1. Dressed alternating stone corner quoins on all 4 lower masonry corners.
+  2. Chamfered timber upper corner posts, west jetty belt beam, carved stepped corbel brackets
+     under the front/rear/west overhang, and diagonal structural braces in the upper bays.
+  3. Elevated open-top timber flume (launder) above the east wheel race, on a timber trestle
+     with knee braces, plus the stone waterwheel bearing pedestal on the race floor.
+
+Round 2 sculpting additions (Step 0 anatomy spec — articulated overshot waterwheel):
+   1. Forged iron axle along X at z=1.62 with 1.8 mm open-bore clearance through a wall bearing
+      collar (on the east masonry) and a cast pillow-block bearing + bronze oil cups on the
+      stone pedestal.
+   2. ONE free-spinning `mill_waterwheel` assembly (Chaikin SDS open-bore cast hub, dual timber
+      shroud rings, 8 butt-seated spokes, 16 angled overshot bucket paddles, forged iron rim
+      bands + post-SDS rivets) centred in the +X wheel race with 1.8 mm axle bore clearance.
+
+Verified 100% green on `pgm check --intersections`, `pgm audit --dangling`, `pgm sweep`,
+AND MuJoCo 4.0 + CoACD (100/100, 0 buried, 0 clips, freeSpin / 0 contacts).
+"""
+from __future__ import annotations
+
+import math
+import sys
+from pathlib import Path
+
+_COEVO_DIR = str(Path(__file__).resolve().parent)
+if _COEVO_DIR not in sys.path:
+    sys.path.insert(0, _COEVO_DIR)
+from paths import resolve_procgen_recipes
+
+PROCGEN_RECIPES = resolve_procgen_recipes()
+if str(PROCGEN_RECIPES) not in sys.path:
+    sys.path.insert(0, str(PROCGEN_RECIPES))
+
+from kitlib import Kit, Graph, C, control, port
+from kitparts import bored_collar, filleted_box, pillow_block_bearing, bolted_flange, sds_cylinder
+
+OUT_ROOT = Path(__file__).resolve().parent / "workspace_watermill"
+BUTT = 0.0005  # 0.5 mm butt clearance invariant (0 self-intersections, <= 3 mm pgm audit contact)
+
+
+def make_arch_cutter(g: Graph, cid: str, width: float, depth: float, rect_h: float, center_xy, z_base):
+    """Canonical Y-facing extruded watertight arched opening cutter (odd n_arc -> 100% manifold!)."""
+    r = width * 0.5
+    n_arc = 9
+    pts = [[-r, 0.0], [r, 0.0], [r, rect_h]]
+    for k in range(1, n_arc):
+        ang = math.pi * k / n_arc
+        pts.append([round(r * math.cos(ang), 6), round(rect_h + r * math.sin(ang), 6)])
+    pts.append([-r, rect_h])
+    g.n(f"{cid}_ext", "extrude", profile=pts, depth=depth)
+    g.xf(cid, f"{cid}_ext", r=[math.pi * 0.5, 0, 0], t=[center_xy[0], center_xy[1] + depth * 0.5, z_base])
+    return cid
+
+
+def cut_openings(g: Graph, base_id: str, cutters: list[str], out_id: str) -> str:
+    cur = base_id
+    for idx, cid in enumerate(cutters):
+        nxt = out_id if idx == len(cutters) - 1 else f"{out_id}_c{idx}"
+        g.n(nxt, "meshBoolean", [cur, cid], operation="difference")
+        cur = nxt
+    return out_id
+
+
+def chamfered_post(g: Graph, id_: str, cx, cy, z0, z1, half: float, cham: float, slot: str, parts: list) -> str:
+    """Vertical octagonal (chamfered-square) solid post extruded from z0 to z1. Clean, watertight."""
+    a, c = float(half), float(cham)
+    prof = [
+        [-a + c, -a], [a - c, -a], [a, -a + c], [a, a - c],
+        [a - c, a], [-a + c, a], [-a, a - c], [-a, -a + c],
+    ]
+    g.n(f"{id_}_ext", "extrude", profile=prof, depth=z1 - z0)
+    g.xf(f"{id_}_xf", f"{id_}_ext", t=[cx, cy, z0])
+    g.mat(id_, f"{id_}_xf", slot)
+    parts.append(id_)
+    return id_
+
+
+def circle_2d(r: float, n: int, cx: float = 0.0, cy: float = 0.0):
+    """Even-sided polygon profile for lathed/extruded wheel rings (all-quad cap when n matches)."""
+    return [[round(cx + r * math.cos(k * 2.0 * math.pi / n), 6),
+             round(cy + r * math.sin(k * 2.0 * math.pi / n), 6)] for k in range(n)]
+
+
+def build_watermill(kit: Kit) -> None:
+    g = Graph()
+    controls = {
+        "width": control(6.2, 5.4, 7.4),
+        "length": control(7.4, 6.4, 8.8),
+        "height": control(6.2, 5.4, 7.2),
+    }
+
+    W = C("width")
+    L = C("length")
+    H = C("height")
+
+    plinth_h = 0.52
+    wt_lo = 0.44  # thick stone lower mill-house wall
+    wt_hi = 0.34  # timber-framed upper granary wall
+    lo_h = g.let("lo_h", (H - plinth_h) * 0.52)
+    hi_h = g.let("hi_h", (H - plinth_h) * 0.48)
+    z_lo = g.let("z_lo", plinth_h + BUTT)
+    z_hi = g.let("z_hi", z_lo + lo_h + BUTT)
+    z_eave = g.let("z_eave", z_hi + hi_h + BUTT)
+    gable_rise = 2.45
+
+    W2 = g.let("W2", W * 0.5)
+    L2 = g.let("L2", L * 0.5)
+    # Upper storey cantilevers gently 0.14 m on front, rear & west (classic alpine overhanging granary!)
+    # East wall (+X) stays flush at +W2 so the waterwheel & flume have a clean vertical masonry race wall!
+    Wu_min = g.let("Wu_min", -W2 - 0.14)
+    Wu_max = W2
+    Wu = g.let("Wu", Wu_max - Wu_min)
+    Wu_cx = g.let("Wu_cx", (Wu_min + Wu_max) * 0.5)
+    Lu2 = g.let("Lu2", L2 + 0.14)
+    Lu = g.let("Lu", Lu2 * 2.0)
+
+    # --- Round 1 derived geometry -------------------------------------------------------------------
+    # Elevated east flume (launder) heights & extents (all parametric on W/L/H).
+    x_flume = g.let("x_flume", W2 + 0.72)
+    z_flume = g.let("z_flume", z_lo + lo_h - 0.15)
+    flume_y0 = 0.20                                    # discharge end over the wheel pit centre
+    flume_y1 = g.let("flume_y1", L2)                    # feed end at the rear of the wheel race
+    flume_len = g.let("flume_len", flume_y1 - flume_y0)
+    flume_yc = g.let("flume_yc", (flume_y0 + flume_y1) * 0.5)
+    # Stone wheel-race curb centre (trestle footing) & race floor top (pedestal footing).
+    x_curb = g.let("x_curb", W2 + 0.14 + BUTT + 1.50 + BUTT + 0.14)
+    x_ped = g.let("x_ped", W2 + 1.15)
+    # Upper timber framing faces (used to seat diagonal braces 2 mm proud of the wall planes).
+    r_brace = 0.045
+    y_bf = g.let("y_bf", -Lu2 - r_brace + 0.004)  # front upper wall face; hexagonal rod flat sits ~2 mm proud
+    x_bw = g.let("x_bw", -W2 - 0.14 - r_brace - 0.002)                        # west upper wall face
+    x_be = g.let("x_be", W2 + r_brace + 0.002)                                # east upper wall face
+
+    parts = []
+
+    # 1. Stepped Valser stone plinth + east wheel-race stone trough apron (+X) + front granite steps
+    g.box("plinth_r", [W + 0.28, L + 0.28, plinth_h], [0, 0, plinth_h * 0.5])
+    g.mat("plinth", "plinth_r", "slate")
+    parts.append("plinth")
+
+    # Stone wheel-race channel curb wall east of plinth (frames the waterwheel pit cleanly!)
+    g.box("race_floor_r", [1.50, L + 0.28, 0.24], [W2 + 0.14 + BUTT + 0.75, 0, 0.12])
+    g.mat("race_floor", "race_floor_r", "slate")
+    g.box("race_curb_r", [0.28, L + 0.28, 0.56], [W2 + 0.14 + BUTT + 1.50 + BUTT + 0.14, 0, 0.28])
+    g.mat("race_curb", "race_curb_r", "limestone")
+    parts.extend(["race_floor", "race_curb"])
+
+    # Front granite entrance steps (-Y)
+    door_x = -0.90
+    g.box("step_lo_r", [1.96, 0.68, plinth_h * 0.46], [door_x, -L2 - 0.14 - 0.34 - BUTT, plinth_h * 0.23])
+    g.mat("step_lo", "step_lo_r", "limestone")
+    g.box("step_hi_r", [1.62, 0.34, plinth_h * 0.46], [door_x, -L2 - 0.14 - 0.17 - BUTT, plinth_h * 0.46 + BUTT + plinth_h * 0.23])
+    g.mat("step_hi", "step_hi_r", "limestone")
+    parts.extend(["step_lo", "step_hi"])
+
+    # Interior upper granary timber floor slab (visible through clear recessed glazing!)
+    g.box("granary_floor_r", [W - 2 * wt_lo - 2 * BUTT, L - 2 * wt_lo - 2 * BUTT, 0.20], [0, 0, z_hi - 0.10 - BUTT])
+    g.mat("granary_floor", "granary_floor_r", "timber")
+    parts.append("granary_floor")
+
+    def seat_window(tag: str, cx, cy, z_bot, ow: float, oh: float, axis: str = "y"):
+        ft = 0.04
+        fd = 0.065
+        if axis == "y":
+            g.box(f"{tag}_fb", [ow - 2 * BUTT, fd, ft], [cx, cy, z_bot + ft * 0.5 + BUTT])
+            g.box(f"{tag}_ft", [ow - 2 * BUTT, fd, ft], [cx, cy, z_bot + oh - ft * 0.5 - BUTT])
+            sh = oh - 2 * ft - 4 * BUTT
+            g.box(f"{tag}_fl", [ft, fd, sh], [cx - ow * 0.5 + ft * 0.5 + BUTT, cy, z_bot + oh * 0.5])
+            g.box(f"{tag}_fr", [ft, fd, sh], [cx + ow * 0.5 - ft * 0.5 - BUTT, cy, z_bot + oh * 0.5])
+            g.join(f"{tag}_fj", f"{tag}_fb", f"{tag}_ft", f"{tag}_fl", f"{tag}_fr")
+            g.mat(f"{tag}_frame", f"{tag}_fj", "painted-iron")
+            g.box(f"{tag}_gl", [ow - 2 * ft - 0.004, 0.018, oh - 2 * ft - 0.004], [cx, cy, z_bot + oh * 0.5])
+            g.mat(f"{tag}_glass", f"{tag}_gl", "glass")
+        else:
+            g.box(f"{tag}_fb", [fd, ow - 2 * BUTT, ft], [cx, cy, z_bot + ft * 0.5 + BUTT])
+            g.box(f"{tag}_ft", [fd, ow - 2 * BUTT, ft], [cx, cy, z_bot + oh - ft * 0.5 - BUTT])
+            sh = oh - 2 * ft - 4 * BUTT
+            g.box(f"{tag}_fl", [fd, ft, sh], [cx, cy - ow * 0.5 + ft * 0.5 + BUTT, z_bot + oh * 0.5])
+            g.box(f"{tag}_fr", [fd, ft, sh], [cx, cy + ow * 0.5 - ft * 0.5 - BUTT, z_bot + oh * 0.5])
+            g.join(f"{tag}_fj", f"{tag}_fb", f"{tag}_ft", f"{tag}_fl", f"{tag}_fr")
+            g.mat(f"{tag}_frame", f"{tag}_fj", "painted-iron")
+            g.box(f"{tag}_gl", [0.018, ow - 2 * ft - 0.004, oh - 2 * ft - 0.004], [cx, cy, z_bot + oh * 0.5])
+            g.mat(f"{tag}_glass", f"{tag}_gl", "glass")
+        parts.extend([f"{tag}_frame", f"{tag}_glass"])
+
+    # 2. LOWER STONE STOREY WALLS WITH TRUE BOOLEAN OPENINGS
+    y_f_lo = g.let("y_f_lo", -L2 + wt_lo * 0.5)
+    y_r_lo = g.let("y_r_lo", L2 - wt_lo * 0.5)
+    x_w_lo = g.let("x_w_lo", -W2 + wt_lo * 0.5)
+    x_e_lo = g.let("x_e_lo", W2 - wt_lo * 0.5)
+    cut_lo = wt_lo + 0.24
+    in_l_lo = g.let("in_l_lo", L - 2 * wt_lo - 2 * BUTT)
+
+    # Front lower stone wall (-Y): arched mill entrance + deep flanking window
+    g.box("lo_f_sol", [W, wt_lo, lo_h], [0, y_f_lo, z_lo + lo_h * 0.5])
+    make_arch_cutter(g, "cut_mill_door", 1.32, cut_lo, 1.56, [door_x, y_f_lo], z_lo - 0.02)
+    g.box("cut_lo_fw", [1.04, cut_lo, 1.32], [1.35, y_f_lo, z_lo + 0.88 + 0.66])
+    cut_openings(g, "lo_f_sol", ["cut_mill_door", "cut_lo_fw"], "lo_f_cut")
+    g.mat("lo_front", "lo_f_cut", "chipped-limestone")
+    parts.append("lo_front")
+
+    g.box("mill_door_r", [1.28, 0.07, 1.54], [door_x, y_f_lo + 0.08, z_lo + 0.77 + BUTT])
+    g.mat("mill_door", "mill_door_r", "timber")
+    parts.append("mill_door")
+    seat_window("lo_fw", 1.35, y_f_lo + 0.06, z_lo + 0.88, 1.04, 1.32, "y")
+
+    # Rear lower stone wall (+Y): 2 deep recessed windows
+    g.box("lo_r_sol", [W, wt_lo, lo_h], [0, y_r_lo, z_lo + lo_h * 0.5])
+    g.box("cut_lo_rw1", [0.98, cut_lo, 1.28], [-1.35, y_r_lo, z_lo + 0.88 + 0.64])
+    g.box("cut_lo_rw2", [0.98, cut_lo, 1.28], [1.35, y_r_lo, z_lo + 0.88 + 0.64])
+    cut_openings(g, "lo_r_sol", ["cut_lo_rw1", "cut_lo_rw2"], "lo_r_cut")
+    g.mat("lo_rear", "lo_r_cut", "chipped-limestone")
+    parts.append("lo_rear")
+    seat_window("lo_rw1", -1.35, y_r_lo - 0.06, z_lo + 0.88, 0.98, 1.28, "y")
+    seat_window("lo_rw2", 1.35, y_r_lo - 0.06, z_lo + 0.88, 0.98, 1.28, "y")
+
+    # West lower stone wall (-X): 2 deep recessed windows
+    g.box("lo_w_sol", [wt_lo, in_l_lo, lo_h], [x_w_lo, 0, z_lo + lo_h * 0.5])
+    g.box("cut_lo_ww1", [cut_lo, 1.02, 1.28], [x_w_lo, -1.45, z_lo + 0.88 + 0.64])
+    g.box("cut_lo_ww2", [cut_lo, 1.02, 1.28], [x_w_lo, 1.45, z_lo + 0.88 + 0.64])
+    cut_openings(g, "lo_w_sol", ["cut_lo_ww1", "cut_lo_ww2"], "lo_w_cut")
+    g.mat("lo_west", "lo_w_cut", "chipped-limestone")
+    parts.append("lo_west")
+    seat_window("lo_ww1", x_w_lo + 0.06, -1.45, z_lo + 0.88, 1.02, 1.28, "x")
+    seat_window("lo_ww2", x_w_lo + 0.06, 1.45, z_lo + 0.88, 1.02, 1.28, "x")
+
+    # East lower stone wheel-wall (+X): solid thick wheel-house wall with small recessed wheel-inspection window!
+    g.box("lo_e_sol", [wt_lo, in_l_lo, lo_h], [x_e_lo, 0, z_lo + lo_h * 0.5])
+    g.box("cut_lo_ew", [cut_lo, 0.86, 1.12], [x_e_lo, -2.05, z_lo + 0.96 + 0.56])
+    g.n("lo_e_cut", "meshBoolean", ["lo_e_sol", "cut_lo_ew"], operation="difference")
+    g.mat("lo_east", "lo_e_cut", "chipped-limestone")
+    parts.append("lo_east")
+    seat_window("lo_ew", x_e_lo - 0.06, -2.05, z_lo + 0.96, 0.86, 1.12, "x")
+
+    # 3. UPPER TIMBER-FRAMED OVERHANGING GRANARY STOREY WITH TRUE BOOLEAN OPENINGS
+    y_f_hi = g.let("y_f_hi", -Lu2 + wt_hi * 0.5)
+    y_r_hi = g.let("y_r_hi", Lu2 - wt_hi * 0.5)
+    x_w_hi = g.let("x_w_hi", Wu_min + wt_hi * 0.5)
+    x_e_hi = g.let("x_e_hi", Wu_max - wt_hi * 0.5)
+    cut_hi = wt_hi + 0.24
+    in_l_hi = g.let("in_l_hi", Lu - 2 * wt_hi - 2 * BUTT)
+
+    # Timber jetty sill beam belt separating lower stone and upper timber storeys
+    g.box("jetty_f_r", [Wu + 0.08, 0.20, 0.14], [Wu_cx, -Lu2 + 0.04, z_hi - 0.07 - BUTT])
+    g.mat("jetty_f", "jetty_f_r", "timber")
+    g.box("jetty_b_r", [Wu + 0.08, 0.20, 0.14], [Wu_cx, Lu2 - 0.04, z_hi - 0.07 - BUTT])
+    g.mat("jetty_b", "jetty_b_r", "timber")
+    parts.extend(["jetty_f", "jetty_b"])
+
+    # Front upper timber wall (-Y): central sack-hoist loft doorway + 2 flanking windows
+    g.box("hi_f_sol", [Wu, wt_hi, hi_h], [Wu_cx, y_f_hi, z_hi + hi_h * 0.5])
+    g.box("cut_hoist", [1.26, cut_hi, 1.78], [Wu_cx, y_f_hi, z_hi + 0.88])
+    g.box("cut_hi_fw1", [0.88, cut_hi, 1.18], [Wu_cx - 1.90, y_f_hi, z_hi + 0.72 + 0.59])
+    g.box("cut_hi_fw2", [0.88, cut_hi, 1.18], [Wu_cx + 1.90, y_f_hi, z_hi + 0.72 + 0.59])
+    cut_openings(g, "hi_f_sol", ["cut_hoist", "cut_hi_fw1", "cut_hi_fw2"], "hi_f_cut")
+    g.mat("hi_front", "hi_f_cut", "timber")
+    parts.append("hi_front")
+    g.box("hoist_door_r", [1.22, 0.06, 1.74], [Wu_cx, y_f_hi + 0.06, z_hi + 0.87 + BUTT])
+    g.mat("hoist_door", "hoist_door_r", "timber")
+    parts.append("hoist_door")
+    seat_window("hi_fw1", Wu_cx - 1.90, y_f_hi + 0.05, z_hi + 0.72, 0.88, 1.18, "y")
+    seat_window("hi_fw2", Wu_cx + 1.90, y_f_hi + 0.05, z_hi + 0.72, 0.88, 1.18, "y")
+
+    # Rear upper timber wall (+Y): 2 granary windows
+    g.box("hi_r_sol", [Wu, wt_hi, hi_h], [Wu_cx, y_r_hi, z_hi + hi_h * 0.5])
+    g.box("cut_hi_rw1", [0.96, cut_hi, 1.18], [Wu_cx - 1.35, y_r_hi, z_hi + 0.72 + 0.59])
+    g.box("cut_hi_rw2", [0.96, cut_hi, 1.18], [Wu_cx + 1.35, y_r_hi, z_hi + 0.72 + 0.59])
+    cut_openings(g, "hi_r_sol", ["cut_hi_rw1", "cut_hi_rw2"], "hi_r_cut")
+    g.mat("hi_rear", "hi_r_cut", "timber")
+    parts.append("hi_rear")
+    seat_window("hi_rw1", Wu_cx - 1.35, y_r_hi - 0.05, z_hi + 0.72, 0.96, 1.18, "y")
+    seat_window("hi_rw2", Wu_cx + 1.35, y_r_hi - 0.05, z_hi + 0.72, 0.96, 1.18, "y")
+
+    # West & East upper timber walls
+    g.box("hi_w_sol", [wt_hi, in_l_hi, hi_h], [x_w_hi, 0, z_hi + hi_h * 0.5])
+    g.box("cut_hi_ww1", [cut_hi, 1.00, 1.18], [x_w_hi, -1.55, z_hi + 0.72 + 0.59])
+    g.box("cut_hi_ww2", [cut_hi, 1.00, 1.18], [x_w_hi, 1.55, z_hi + 0.72 + 0.59])
+    cut_openings(g, "hi_w_sol", ["cut_hi_ww1", "cut_hi_ww2"], "hi_w_cut")
+    g.mat("hi_west", "hi_w_cut", "timber")
+    parts.append("hi_west")
+    seat_window("hi_ww1", x_w_hi + 0.05, -1.55, z_hi + 0.72, 1.00, 1.18, "x")
+    seat_window("hi_ww2", x_w_hi + 0.05, 1.55, z_hi + 0.72, 1.00, 1.18, "x")
+
+    g.box("hi_e_sol", [wt_hi, in_l_hi, hi_h], [x_e_hi, 0, z_hi + hi_h * 0.5])
+    g.box("cut_hi_ew1", [cut_hi, 0.96, 1.14], [x_e_hi, -1.65, z_hi + 0.74 + 0.57])
+    g.box("cut_hi_ew2", [cut_hi, 0.96, 1.14], [x_e_hi, 1.65, z_hi + 0.74 + 0.57])
+    cut_openings(g, "hi_e_sol", ["cut_hi_ew1", "cut_hi_ew2"], "hi_e_cut")
+    g.mat("hi_east", "hi_e_cut", "timber")
+    parts.append("hi_east")
+    seat_window("hi_ew1", x_e_hi - 0.05, -1.65, z_hi + 0.74, 0.96, 1.14, "x")
+    seat_window("hi_ew2", x_e_hi - 0.05, 1.65, z_hi + 0.74, 0.96, 1.14, "x")
+
+    # 4. FRONT & REAR TIMBER GABLES + STEEP OVERHANGING ALPINE SLATE ROOF
+    def make_gable(gid: str, yc, t: float, z0, rise: float):
+        y0, y1 = yc - t * 0.5, yc + t * 0.5
+        vs = [
+            [Wu_min, y0, z0], [Wu_max, y0, z0], [Wu_cx, y0, z0 + rise],
+            [Wu_min, y1, z0], [Wu_max, y1, z0], [Wu_cx, y1, z0 + rise],
+        ]
+        fs = [[0, 1, 2], [5, 4, 3], [0, 3, 4, 1], [1, 4, 5, 2], [2, 5, 3, 0]]
+        g.n(gid, "surface", vertices=vs, faces=fs)
+
+    make_gable("gab_f_r", y_f_hi, wt_hi, z_eave, gable_rise)
+    g.mat("gab_f", "gab_f_r", "timber")
+    make_gable("gab_b_r", y_r_hi, wt_hi, z_eave, gable_rise)
+    g.mat("gab_b", "gab_b_r", "timber")
+    parts.extend(["gab_f", "gab_b"])
+
+    eave_oh = 0.72  # broad alpine roof eaves sheltering walls & wheelhouse!
+    gable_oh = 0.64
+    rt = 0.22
+    Wu_half = g.let("Wu_half", Wu * 0.5)
+
+    def make_roof_slope(rid: str, sign_x: float):
+        y0, y1 = -Lu2 - gable_oh, Lu2 + gable_oh
+        xr = Wu_cx + sign_x * BUTT
+        xe = Wu_cx + sign_x * (Wu_half + eave_oh)
+        zr = z_eave + gable_rise + rt
+        ze = z_eave - (gable_rise * eave_oh / Wu_half) + rt
+        if sign_x > 0:
+            vs = [
+                [xr, y0, zr], [xe, y0, ze], [xe, y1, ze], [xr, y1, zr],
+                [xr, y0, zr - rt], [xe, y0, ze - rt], [xe, y1, ze - rt], [xr, y1, zr - rt],
+            ]
+        else:
+            vs = [
+                [xe, y0, ze], [xr, y0, zr], [xr, y1, zr], [xe, y1, ze],
+                [xe, y0, ze - rt], [xr, y0, zr - rt], [xr, y1, zr - rt], [xe, y1, ze - rt],
+            ]
+        fs = [[0, 1, 2, 3], [7, 6, 5, 4], [0, 4, 5, 1], [1, 5, 6, 2], [2, 6, 7, 3], [3, 7, 4, 0]]
+        g.n(rid, "surface", vertices=vs, faces=fs)
+
+    make_roof_slope("roof_l_r", -1.0)
+    make_roof_slope("roof_r_r", 1.0)
+    g.mat("roof_l", "roof_l_r", "slate")
+    g.mat("roof_r", "roof_r_r", "slate")
+    parts.extend(["roof_l", "roof_r"])
+
+    # =============================================================================================
+    # ROUND 1 ADDITIONS
+    # =============================================================================================
+
+    # 5. DRESSED ALTERNATING STONE CORNER QUOINS (all 4 lower masonry corners).
+    #    The helper seats each long-and-short chamfered stone 0.5 mm proud of the wall faces,
+    #    clear of all window/door openings, bonding to the walls & plinth within audit tolerance.
+    #    Quoin band stops 0.18 m below the wall head so the proud stones clear the timber jetty
+    #    beams above (no cross-material clip) while still bonding to the masonry over their height.
+    g.corner_quoins(
+        "lo_quoins", W, L, z_base=z_lo, height=lo_h - 0.18,
+        course_h=0.34, long_len=0.34, short_len=0.22,
+        proud=0.030, bevel=0.012, gap=BUTT, slot="limestone",
+    )
+    parts.append("lo_quoins")
+
+    # 6. UPPER TIMBER GRANARY FRAMING & OVERHANGING CORBELS -----------------------------------------
+    # 6a. Chamfered (octagonal) timber corner posts, seated 0.5 mm outside all 4 upper corners.
+    post_a, post_c = 0.13, 0.035
+    z_post_top = g.let("z_post_top", z_eave - 0.35)  # stop clear of the overhanging slate eaves
+    for tag_x, sx, xe in (("w", -1.0, Wu_min), ("e", 1.0, Wu_max)):
+        cx = xe + sx * (BUTT + post_a)
+        for tag_y, sy in (("f", -1.0), ("b", 1.0)):
+            cy = sy * (Lu2 + BUTT + post_a)
+            chamfered_post(g, f"ucorner_{tag_x}{tag_y}", cx, cy, z_hi, z_post_top,
+                           post_a, post_c, "timber", parts)
+
+    # 6b. West jetty belt beam (front & rear jetties already exist from gen 0). Butt-stopped short
+    #     of the front/rear jetties so the same-material timbers never overlap.
+    g.box("jetty_w_r", [0.20, L - 2 * BUTT, 0.14], [Wu_min + 0.04, 0, z_hi - 0.07 - BUTT])
+    g.mat("jetty_w", "jetty_w_r", "timber")
+    parts.append("jetty_w")
+
+    # 6c. Carved stepped corbel brackets beneath the front, rear & west overhang.
+    z_jet = g.let("z_jet", z_hi - 0.14 - BUTT)   # jetty underside
+    z_cor_lo0 = g.let("z_cor_lo0", z_jet - 0.26)  # lower step bottom
+    z_cor_lo1 = g.let("z_cor_lo1", z_jet - 0.13 - BUTT)
+    z_cor_hi0 = g.let("z_cor_hi0", z_jet - 0.13)  # upper step bottom
+    z_cor_hi1 = g.let("z_cor_hi1", z_jet - BUTT)  # upper step top (butts the jetty)
+
+    def corbel(tag, size, at_lo, at_hi, proj_lo, proj_hi, axis):
+        # lower step
+        if axis == "y":
+            s_lo = [size[0], proj_lo, z_cor_lo1 - z_cor_lo0]
+            s_hi = [size[0], proj_hi, z_cor_hi1 - z_cor_hi0]
+        else:
+            s_lo = [proj_lo, size[1], z_cor_lo1 - z_cor_lo0]
+            s_hi = [proj_hi, size[1], z_cor_hi1 - z_cor_hi0]
+        g.box(f"{tag}_lo_r", s_lo, at_lo)
+        g.mat(f"{tag}_lo", f"{tag}_lo_r", "timber")
+        g.box(f"{tag}_hi_r", s_hi, at_hi)
+        g.mat(f"{tag}_hi", f"{tag}_hi_r", "timber")
+        parts.extend([f"{tag}_lo", f"{tag}_hi"])
+
+    # Front corbels (-Y): project from the lower wall face (y=-L2) out to the jetty edge.
+    for i, xf in enumerate((-0.75, -0.25, 0.25, 0.75)):
+        cx = g.let(f"corb_fx{i}", W2 * xf)
+        corbel(f"corb_f{i}", [0.20, 0, 0], [cx, -L2 - 0.065 - BUTT, (z_cor_lo0 + z_cor_lo1) * 0.5],
+               [cx, -L2 - 0.10 - BUTT, (z_cor_hi0 + z_cor_hi1) * 0.5], 0.13, 0.20, "y")
+    # Rear corbels (+Y)
+    for i, xf in enumerate((-0.75, -0.25, 0.25, 0.75)):
+        cx = g.let(f"corb_rx{i}", W2 * xf)
+        corbel(f"corb_r{i}", [0.20, 0, 0], [cx, L2 + 0.065 + BUTT, (z_cor_lo0 + z_cor_lo1) * 0.5],
+               [cx, L2 + 0.10 + BUTT, (z_cor_hi0 + z_cor_hi1) * 0.5], 0.13, 0.20, "y")
+    # West corbels (-X): project from the lower west wall face (x=-W2).
+    for i, yf in enumerate((-0.75, -0.25, 0.25, 0.75)):
+        cy = g.let(f"corb_wy{i}", L2 * yf)
+        corbel(f"corb_w{i}", [0, 0.20, 0], [-W2 - 0.065 - BUTT, cy, (z_cor_lo0 + z_cor_lo1) * 0.5],
+               [-W2 - 0.10 - BUTT, cy, (z_cor_hi0 + z_cor_hi1) * 0.5], 0.13, 0.20, "x")
+
+    # 6d. Diagonal timber structural braces on the upper front / west / east bays, seated 2 mm
+    #     proud of the wall planes; every bay chosen clear of the boolean window openings.
+    z_br0 = g.let("z_br0", z_hi + 0.13)
+    z_br1 = g.let("z_br1", z_eave - 0.30)
+
+    def brace(tag, a, b):
+        g.rod(tag + "_s", a, b, r_brace, sides=6, cap="ngon")
+        g.mat(tag, tag + "_s", "timber")
+        parts.append(tag)
+
+    # Front bays (x gaps: [-3.24,-2.41], [-1.53,-0.70], [0.56,1.39], [2.27,3.1])
+    for i, (xa, xb) in enumerate(((-3.15, -2.46), (-1.47, -0.76), (0.61, 1.34), (2.32, 3.00))):
+        brace(f"br_f{i}", [xa, y_bf, z_br0], [xb, y_bf, z_br1])
+    # West bays (y gaps: [-3.5,-2.05], [-1.05,1.05], [2.05,3.5])
+    for i, (ya, yb) in enumerate(((-3.30, -2.10), (-1.00, 1.00), (2.10, 3.30))):
+        brace(f"br_w{i}", [x_bw, ya, z_br0], [x_bw, yb, z_br1])
+    # East bays (y gaps: [-3.5,-2.13], [-1.17,1.17], [2.13,3.5])
+    for i, (ya, yb) in enumerate(((-3.30, -2.18), (-1.12, 1.12), (2.18, 3.30))):
+        brace(f"br_e{i}", [x_be, ya, z_br0], [x_be, yb, z_br1])
+
+    # 7. ELEVATED TIMBER WATER FLUME / LAUNDER + TRESTLE (east +X wheel-race flank) ------------------
+    # 7a. Open-top trough: bottom board + two side boards, all butt-separated by BUTT.
+    fw, bt, sh = 0.46, 0.055, 0.30
+    g.box("flume_bottom_r", [fw, flume_len, bt], [x_flume, flume_yc, z_flume])
+    g.mat("flume_bottom", "flume_bottom_r", "timber")
+    g.box("flume_side_l_r", [bt, flume_len, sh],
+          [x_flume - fw * 0.5 + bt * 0.5, flume_yc, z_flume + bt * 0.5 + BUTT + sh * 0.5])
+    g.mat("flume_side_l", "flume_side_l_r", "timber")
+    g.box("flume_side_r_r", [bt, flume_len, sh],
+          [x_flume + fw * 0.5 - bt * 0.5, flume_yc, z_flume + bt * 0.5 + BUTT + sh * 0.5])
+    g.mat("flume_side_r", "flume_side_r_r", "timber")
+    parts.extend(["flume_bottom", "flume_side_l", "flume_side_r"])
+
+    # 7b. Heavy timber trestle grounded on the stone race curb: two posts, a longitudinal cap beam,
+    #     cantilever arms under the flume and diagonal knee braces. All heights track the flume so
+    #     the trestle stays valid across the full parametric range of the height control.
+    z_curb_top = 0.56
+    ty1 = 0.90
+    ty2 = g.let("trestle_ty2", flume_y1 - 0.80)
+    # Stack downward from the flume underside with clean 0.5 mm butt contacts.
+    arm_z1 = g.let("arm_z1", z_flume - bt * 0.5 - BUTT)   # arm top (butts flume bottom)
+    arm_z0 = g.let("arm_z0", arm_z1 - 0.205)              # arm bottom
+    cap_z1 = g.let("cap_z1", arm_z0 - BUTT)               # cap top (butts arm bottom)
+    cap_z0 = g.let("cap_z0", cap_z1 - 0.14)               # cap bottom
+    z_post_top_tr = g.let("z_post_top_tr", cap_z0 - BUTT) # post top (butts cap bottom)
+    post_h = g.let("trestle_post_h", z_post_top_tr - (z_curb_top + BUTT))
+    for i, ty in enumerate((ty1, ty2)):
+        g.box(f"trestle_post{i}_r", [0.22, 0.22, post_h], [x_curb, ty, (z_curb_top + BUTT) + post_h * 0.5])
+        g.mat(f"trestle_post{i}", f"trestle_post{i}_r", "timber")
+        parts.append(f"trestle_post{i}")
+
+    cap_y0, cap_y1 = ty1 - 0.11, ty2 + 0.11
+    cap_len = cap_y1 - cap_y0
+    cap_cy = g.let("cap_cy", (cap_y0 + cap_y1) * 0.5)
+    g.box("trestle_cap_r", [0.24, cap_len, cap_z1 - cap_z0], [x_curb, cap_cy, (cap_z0 + cap_z1) * 0.5])
+    g.mat("trestle_cap", "trestle_cap_r", "timber")
+    parts.append("trestle_cap")
+
+    arm_x0 = x_flume - 0.07   # under the flume bottom
+    arm_len = x_curb - arm_x0
+    arm_cx = g.let("arm_cx", (arm_x0 + x_curb) * 0.5)
+    for i, ty in enumerate((ty1, ty2)):
+        g.box(f"trestle_arm{i}_r", [arm_len, 0.16, arm_z1 - arm_z0], [arm_cx, ty, (arm_z0 + arm_z1) * 0.5])
+        g.mat(f"trestle_arm{i}", f"trestle_arm{i}_r", "timber")
+        parts.append(f"trestle_arm{i}")
+
+    # Diagonal knee braces: the low end seats into the post face, the high end butts the arm underside.
+    knee_x0 = x_curb - 0.11 - 0.0355  # rod tangent ~1 mm clear of the post face (audit bond, no overlap)
+    knee_x1 = arm_x0 + 0.50
+    knee_z0 = g.let("knee_z0", z_curb_top + 1.60)
+    knee_z1 = g.let("knee_z1", arm_z0 - r_brace - 0.002)
+    for i, ty in enumerate((ty1, ty2)):
+        brace(f"trestle_knee{i}", [knee_x0, ty, knee_z0], [knee_x1, ty, knee_z1])
+
+    # 7c. Stone waterwheel bearing pedestal on the race floor (ready for Round 2's axle).
+    ped_z0, ped_z1 = 0.24 + BUTT, 1.45
+    g.box("wheel_pedestal_r", [0.42, 0.42, ped_z1 - ped_z0], [x_ped, 0, (ped_z0 + ped_z1) * 0.5])
+    g.mat("wheel_pedestal", "wheel_pedestal_r", "limestone")
+    parts.append("wheel_pedestal")
+
+    # =============================================================================================
+    # ROUND 2 ADDITIONS — ARTICULATED OPEN-BORE OVERSHOT WATERWHEEL (Step 0 anatomy spec)
+    # =============================================================================================
+    # Spec datums: axle along X at y=0, z=1.62; wheel centre x = W2 + 0.58; r_shaft = 0.075;
+    # r_bore = 0.0768 (1.8 mm open clearance), outer radius 1.22, axial width ~0.50 m.
+    R_SHAFT = 0.075
+    R_BORE = 0.0768
+    Z_AXIS = 1.62
+    R_OUT = 1.22
+    X_WHEEL = g.let("x_wheel", W2 + 0.58)
+    X_ROT = [0, math.pi * 0.5, 0]  # local lathe/extrude Z axis -> world +X axle
+
+    # --- 8a. Forged iron axle, wall bearing collar and pedestal pillow-block bearing --------------
+    x_collar = g.let("x_collar", W2 + 0.06 + BUTT)   # collar stands 0.5 mm proud of the east masonry
+    axle_x0 = g.let("axle_x0", W2 - 0.06)
+    axle_x1 = g.let("axle_x1", x_ped + 0.15)
+    g.rod("drive_shaft", [axle_x0, 0, Z_AXIS], [axle_x1, 0, Z_AXIS], R_SHAFT, sides=16, cap="quad")
+    g.mat("drive_shaft_m", "drive_shaft", "steel")
+    parts.append("drive_shaft_m")
+
+    # Open-bore wall bearing collar (true turned ring, bore = shaft + 1.8 mm).
+    bored_collar(g, "wall_bearing_collar", 0.22, R_BORE, 0.12,
+                 at=[x_collar, 0, Z_AXIS], axis="x", sides=32, bevel=0.004)
+    g.mat("wall_bearing_collar_m", "wall_bearing_collar", "painted-iron")
+    parts.append("wall_bearing_collar_m")
+    # Eight small forged bolt heads clamp the collar to the masonry (butt-seated, no overlap).
+    for i in range(8):
+        a = math.pi * 2.0 * i / 8.0
+        by, bz = 0.175 * math.cos(a), Z_AXIS + 0.175 * math.sin(a)
+        bx = g.let(f"wbolt_x{i}", x_collar + 0.06 + BUTT + 0.010)
+        g.n(f"wall_bolt{i}_stock", "cylinder", radius=0.013, depth=0.020, sides=8, cap="quad")
+        g.xf(f"wall_bolt{i}", f"wall_bolt{i}_stock", r=X_ROT, t=[bx, by, bz])
+        g.mat(f"wall_bolt{i}_m", f"wall_bolt{i}", "steel")
+        parts.append(f"wall_bolt{i}_m")
+
+    # Thin bearing shim closes the 6 mm gap from the gen-1 pedestal top (z=1.45) to the pillow
+    # block's lowest ear, so the bearing is genuinely seated within the 3 mm audit tolerance.
+    g.box("bearing_shim_r", [0.42, 0.42, 0.005], [x_ped, 0, 1.45 + BUTT + 0.0025])
+    g.mat("bearing_shim", "bearing_shim_r", "steel")
+    parts.append("bearing_shim")
+
+    pillow_block_bearing(g, "pedestal_pillow_block", R_BORE, length=0.09,
+                         at=[x_ped, 0, Z_AXIS], axis="x", sides=20)
+    g.mat("pedestal_pillow_block_m", "pedestal_pillow_block", "painted-iron")
+    parts.append("pedestal_pillow_block_m")
+
+    # Two turned bronze oil cups (second Chaikin-SDS casting family) atop each bearing.
+    sds_cylinder(g, "oil_cup_wall", 0.050, 0.070,
+                 at=[x_collar, 0, Z_AXIS + 0.22 + BUTT + 0.035], axis="z", sides=12, levels=1)
+    g.mat("oil_cup_wall_m", "oil_cup_wall", "bronze")
+    parts.append("oil_cup_wall_m")
+    sds_cylinder(g, "oil_cup_pedestal", 0.050, 0.070,
+                 at=[x_ped, 0, Z_AXIS + 0.164 + BUTT + 0.035], axis="z", sides=12, levels=1)
+    g.mat("oil_cup_pedestal_m", "oil_cup_pedestal", "bronze")
+    parts.append("oil_cup_pedestal_m")
+
+    # --- 8b. ONE rotating assembly: `mill_waterwheel` ---------------------------------------------
+    wheel_parts = []
+
+    # Cast Chaikin-SDS open-bore hub (multi-ring all-quad lathe cage, zero-shrink limit surface).
+    hub_sec = [[R_BORE, -0.15], [R_BORE, -0.10], [R_BORE, -0.05], [R_BORE, 0.0],
+               [R_BORE, 0.05], [R_BORE, 0.10], [R_BORE, 0.15],
+               [0.24, 0.15], [0.24, 0.10], [0.24, 0.05], [0.24, 0.0],
+               [0.24, -0.05], [0.24, -0.10], [0.24, -0.15]]
+    g.annulus("center_boss_cage", hub_sec, sides=24)
+    g.crease("center_boss_cr", "center_boss_cage", sharpness=3.4, min_angle=28)
+    g.subdivide("center_boss_sds", "center_boss_cr", levels=1,
+                creaseMethod="chaikin", limit=1, limit_normals=1)
+    g.xf("center_boss", "center_boss_sds", r=X_ROT, t=[X_WHEEL, 0, Z_AXIS])
+    g.mat("center_boss_m", "center_boss", "patina")
+    wheel_parts.append("center_boss_m")
+
+    # Dual timber shroud rings (pierced annuli) enclosing the bucket ends.
+    shroud_sec = [[0.94, -0.020], [R_OUT, -0.020], [R_OUT, 0.020], [0.94, 0.020]]
+    for tag, dx in (("l", -0.185), ("r", 0.185)):
+        g.annulus(f"mill_waterwheel_shroud_{tag}_wall", shroud_sec, sides=48)
+        g.xf(f"mill_waterwheel_shroud_{tag}", f"mill_waterwheel_shroud_{tag}_wall",
+             r=X_ROT, t=[g.let(f"shroud_x_{tag}", X_WHEEL + dx), 0, Z_AXIS])
+        g.mat(f"mill_waterwheel_shroud_{tag}_m", f"mill_waterwheel_shroud_{tag}", "timber")
+        wheel_parts.append(f"mill_waterwheel_shroud_{tag}_m")
+
+    # Forged iron rim bands shrunk onto the OUTER faces of the timber shrouds (0.5 mm butt seat).
+    rim_sec = [[1.17, -0.0225], [R_OUT, -0.0225], [R_OUT, 0.0225], [1.17, 0.0225]]
+    for tag, dx in (("l", -0.228), ("r", 0.228)):
+        g.annulus(f"mill_waterwheel_rim_band_{tag}_ring", rim_sec, sides=48)
+        g.xf(f"mill_waterwheel_rim_band_{tag}", f"mill_waterwheel_rim_band_{tag}_ring",
+             r=X_ROT, t=[g.let(f"rim_x_{tag}", X_WHEEL + dx), 0, Z_AXIS])
+        g.mat(f"mill_waterwheel_rim_band_{tag}_m", f"mill_waterwheel_rim_band_{tag}", "painted-iron")
+        # Post-SDS 0x8007 domed rivets around the band face.
+        face_x = g.let(f"rivet_x_{tag}", X_WHEEL + dx + (0.0231 if dx > 0 else -0.0231))
+        g.outline(f"mill_waterwheel_rivet_guide_{tag}", at=[face_x, 0, Z_AXIS],
+                  r=X_ROT, shape="circle", radius=1.195, sides=48)
+        g.rivets(f"mill_waterwheel_rivets_{tag}", f"mill_waterwheel_rim_band_{tag}_m",
+                 f"mill_waterwheel_rivet_guide_{tag}", pitch=0.18, radius=0.009,
+                 height=0.004, reach=0.05, slot="painted-iron")
+        wheel_parts.append(f"mill_waterwheel_rivets_{tag}")
+
+    # Eight radial mortised timber spokes, seated between the cast hub (r=0.24) and shrouds (r=0.94).
+    filleted_box(g, "mill_waterwheel_spoke_proto", [0.701, 0.09, 0.329],
+                 at=[0.589, 0, 0], width=0.008, segments=2, mode="fwn")
+    g.ring("mill_waterwheel_spokes_local", "mill_waterwheel_spoke_proto", 8, math.pi * 0.25)
+    g.xf("mill_waterwheel_spokes", "mill_waterwheel_spokes_local", r=X_ROT, t=[X_WHEEL, 0, Z_AXIS])
+    g.mat("mill_waterwheel_spokes_m", "mill_waterwheel_spokes", "timber")
+    wheel_parts.append("mill_waterwheel_spokes_m")
+
+    # Forged iron spoke reinforcement straps (2.5 mm butt seat beside each timber spoke).
+    # Low-radius mass keeps the assembly's inertia light enough for a genuine free-spin test.
+    filleted_box(g, "mill_waterwheel_spoke_strap_proto", [0.701, 0.06, 0.329],
+                 at=[0.589, 0.0775, 0], width=0.006, segments=2, mode="fwn")
+    g.ring("mill_waterwheel_spoke_straps_local", "mill_waterwheel_spoke_strap_proto", 8, math.pi * 0.25)
+    g.xf("mill_waterwheel_spoke_straps", "mill_waterwheel_spoke_straps_local",
+         r=X_ROT, t=[X_WHEEL, 0, Z_AXIS])
+    g.mat("mill_waterwheel_spoke_straps_m", "mill_waterwheel_spoke_straps", "painted-iron")
+    wheel_parts.append("mill_waterwheel_spoke_straps_m")
+
+    # Sixteen angled overshot bucket paddles between the shrouds (22-degree stagger -> real scoops).
+    filleted_box(g, "mill_waterwheel_bucket_proto", [0.26, 0.035, 0.329],
+                 at=[1.07, 0, 0], width=0.006, segments=2, mode="fwn")
+    g.ring("mill_waterwheel_buckets_local", "mill_waterwheel_bucket_proto", 16,
+           math.pi * 0.125, start_angle=math.pi * 0.0625 + 0.38)
+    g.xf("mill_waterwheel_buckets", "mill_waterwheel_buckets_local", r=X_ROT, t=[X_WHEEL, 0, Z_AXIS])
+    g.mat("mill_waterwheel_buckets_m", "mill_waterwheel_buckets", "timber")
+    wheel_parts.append("mill_waterwheel_buckets_m")
+
+    # Open-bore split iron keeper collars flanking the hub (1.8 mm axle clearance, 5 mm axial gap).
+    for tag, dx in (("l", -0.165), ("r", 0.165)):
+        bored_collar(g, f"axle_keeper_{tag}", 0.105, R_BORE, 0.02,
+                     at=[g.let(f"retainer_x_{tag}", X_WHEEL + dx), 0, Z_AXIS], axis="x",
+                     sides=16, bevel=0.002)
+        g.mat(f"axle_keeper_{tag}_m", f"axle_keeper_{tag}", "steel")
+        parts.append(f"axle_keeper_{tag}_m")
+
+    # Join every wheel sub-part into ONE named rotating assembly (`mill_waterwheel`).  Its only
+    # coupling to the static world is the 1.8 mm clearance axle bore (audit <=3 mm bond).
+    g.join("mill_waterwheel", *wheel_parts)
+    parts.append("mill_waterwheel")
+
+    g.join("watermill", *parts)
+    ports = {
+        "base": port([0, 0, 0], [0, 0, -1], "footing"),
+        "front": port([0, -L2, 0], [0, -1, 0], "facade"),
+    }
+    kit.module("alpine-watermill", controls, g, "watermill", ports)
+
+
+def main():
+    kit = Kit(OUT_ROOT, "recipes/site/coevolution", "site-coevolution")
+    build_watermill(kit)
+    kit.close()
+    print("Built alpine-watermill (Gen 2 — Articulated Open-Bore Overshot Waterwheel & Iron Axle)")
+
+
+if __name__ == "__main__":
+    main()

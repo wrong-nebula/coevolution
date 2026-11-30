@@ -1,0 +1,29 @@
+{
+  "name": "coevolution",
+  "version": "0.3.0",
+  "description": "Bidirectional paint-to-geometry 3D architectural co-evolution with MapAnything metric depth, InstanceRecon N=4 colored TSDF, local SAM 3 proposal discovery, and MuJoCo physics audits.",
+  "license": "Apache-2.0",
+  "repository": "github:wrong-nebula/coevolution",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit",
+    "test:py": "pytest coevolution/test_instancerecon_volumes.py coevolution/test_mapanything_camera_math.py coevolution/test_mapanything_pipeline.py coevolution/test_paint_registration.py coevolution/test_coevolution_v4_suite.py -q"
+  },
+  "dependencies": {
+    "@fal-ai/client": "^1.10.1",
+    "three": "^0.186.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.0",
+    "@types/three": "^0.186.0",
+    "playwright": "^1.64.1",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.5"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  }
+}

@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Aerial Sky-View Village Decomposition · Pure Clay 3D Viewer</title>
+    <style>
+      :root {
+        --bg: #111318;
+        --panel: #171a22;
+        --panel2: #1f2430;
+        --border: rgba(255, 255, 255, 0.10);
+        --ink: #f0f2f7;
+        --muted: #98a2b3;
+        --cyan: #38bdf8;
+        --amber: #fbbf24;
+        --green: #34d399;
+        --pink: #f472b6;
+      }
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+        background: var(--bg); color: var(--ink);
+        font: 12.5px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+        -webkit-font-smoothing: antialiased;
+        font-variant-numeric: tabular-nums;
+      }
+      .app { display: grid; grid-template-rows: 50px 1fr; height: 100vh; width: 100vw; }
+      .app.capture-mode { grid-template-rows: 1fr; }
+      .app.capture-mode .topbar,
+      .app.capture-mode .sidebar,
+      .app.capture-mode .vp-controls,
+      .app.capture-mode .vp-badge,
+      .app.capture-mode .door-prompt,
+      .app.capture-mode .walk-hud,
+      .app.capture-mode .crosshair { display: none !important; }
+      .app.capture-mode .main { grid-template-columns: 1fr; }
+
+      .topbar {
+        display: flex; align-items: center; justify-content: space-between; gap: 12px;
+        padding: 0 16px; background: var(--panel); border-bottom: 1px solid var(--border);
+      }
+      .brand { display: flex; align-items: center; gap: 10px; }
+      .dot-live { width: 8px; height: 8px; border-radius: 50%; background: var(--green); }
+      .title { font-weight: 650; font-size: 13.5px; letter-spacing: -0.01em; }
+      .subtitle { color: var(--muted); font-size: 11.5px; }
+
+      .gen-bar {
+        display: inline-flex; gap: 3px; background: var(--bg); padding: 3px;
+        border-radius: 999px; border: 1px solid var(--border);
+      }
+      .gen-btn {
+        border: 0; background: transparent; color: var(--muted); cursor: pointer;
+        padding: 5px 13px; border-radius: 999px; font: 600 12px/1 inherit;
+      }
+      .gen-btn.active { background: var(--panel2); color: var(--ink); box-shadow: 0 1px 3px rgba(0,0,0,0.45); }
+
+      .main { display: grid; grid-template-columns: 1fr 390px; min-height: 0; }
+      .viewport { position: relative; min-width: 0; height: 100%; overflow: hidden; background: #e1e3e6; }
+      .viewport canvas { display: block; width: 100%; height: 100%; }
+
+      .vp-badge {
+        position: absolute; top: 14px; left: 14px; z-index: 5;
+        background: rgba(17, 19, 24, 0.82); backdrop-filter: blur(10px);
+        border: 1px solid var(--border); border-radius: 9px; padding: 7px 11px;
+        font-size: 11.5px; color: var(--ink); display: flex; gap: 12px; align-items: center;
+      }
+      .vp-badge span.m { color: var(--muted); }
+      .vp-badge strong { color: var(--cyan); font-weight: 650; }
+
+      .vp-controls {
+        position: absolute; bottom: 16px; left: 50%; transform: translateX(-50%); z-index: 6;
+        display: flex; align-items: center; gap: 7px; flex-wrap: wrap; justify-content: center;
+        background: rgba(17, 19, 24, 0.86); backdrop-filter: blur(12px);
+        border: 1px solid var(--border); padding: 6px 10px; border-radius: 12px;
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.32);
+      }
+      .ctrl-btn {
+        border: 1px solid var(--border); background: rgba(255, 255, 255, 0.04);
+        color: var(--muted); cursor: pointer; padding: 5px 10px; border-radius: 7px;
+        font: 550 11.5px/1 inherit;
+      }
+      .ctrl-btn:hover { color: var(--ink); border-color: rgba(255,255,255,0.22); }
+      .ctrl-btn.on { background: rgba(56, 189, 248, 0.18); color: var(--cyan); border-color: rgba(56, 189, 248, 0.5); }
+      .ctrl-btn.on-amber { background: rgba(251, 191, 36, 0.18); color: var(--amber); border-color: rgba(251, 191, 36, 0.5); }
+      .ctrl-btn.on-green { background: rgba(52, 211, 153, 0.18); color: var(--green); border-color: rgba(52, 211, 153, 0.5); }
+
+      .door-prompt {
+        position: absolute; bottom: 68px; left: 50%; transform: translateX(-50%); z-index: 8;
+        display: none; align-items: center; gap: 8px;
+        background: rgba(17, 19, 24, 0.90); backdrop-filter: blur(12px);
+        border: 1px solid rgba(52, 211, 153, 0.55); border-radius: 999px;
+        padding: 7px 14px; font-size: 12px; font-weight: 600; color: var(--ink);
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38); pointer-events: none;
+      }
+      .door-prompt.show { display: inline-flex; }
+      .door-prompt kbd {
+        display: inline-flex; align-items: center; justify-content: center;
+        min-width: 22px; height: 20px; padding: 0 6px; border-radius: 5px;
+        background: rgba(52, 211, 153, 0.22); border: 1px solid rgba(52, 211, 153, 0.6);
+        color: var(--green); font: 700 11px/1 inherit;
+      }
+
+      .walk-hud {
+        position: absolute; top: 54px; left: 14px; z-index: 6;
+        display: none; align-items: center; gap: 10px;
+        background: rgba(17, 19, 24, 0.82); backdrop-filter: blur(10px);
+        border: 1px solid rgba(52, 211, 153, 0.4); border-radius: 8px;
+        padding: 5px 10px; font-size: 11px; color: var(--muted);
+      }
+      .walk-hud.show { display: inline-flex; }
+      .walk-hud strong { color: var(--green); font-weight: 650; }
+
+      .crosshair {
+        position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); z-index: 7;
+        width: 8px; height: 8px; border-radius: 50%;
+        border: 1.5px solid rgba(255, 255, 255, 0.85);
+        box-shadow: 0 0 4px rgba(0, 0, 0, 0.65);
+        pointer-events: none; display: none;
+      }
+      .crosshair.show { display: block; }
+
+      .bldg-actions {
+        display: flex; align-items: center; gap: 6px; margin-top: 6px;
+      }
+      .bldg-btn {
+        border: 1px solid var(--border); background: rgba(255, 255, 255, 0.05);
+        color: var(--ink); border-radius: 6px; padding: 3px 7px;
+        font: 550 10.5px/1.2 inherit; cursor: pointer;
+        display: inline-flex; align-items: center; gap: 5px;
+      }
+      .bldg-btn:hover { border-color: rgba(56, 189, 248, 0.55); color: var(--cyan); }
+      .bldg-btn.door-tp { border-color: rgba(52, 211, 153, 0.35); color: var(--green); }
+      .bldg-btn.door-tp:hover { background: rgba(52, 211, 153, 0.14); border-color: rgba(52, 211, 153, 0.65); }
+      .bldg-btn img.int-thumb {
+        width: 18px; height: 14px; object-fit: cover; border-radius: 3px;
+        border: 1px solid rgba(255, 255, 255, 0.18);
+      }
+
+      .sidebar {
+        background: var(--panel); border-left: 1px solid var(--border);
+        overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 11px;
+      }
+      .card {
+        background: var(--panel2); border: 1px solid var(--border);
+        border-radius: 10px; padding: 10px;
+      }
+      .card-h { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+      .card-t { font-weight: 650; font-size: 12px; }
+      .ref-tabs { display: flex; gap: 4px; }
+      .ref-tab {
+        border: 1px solid var(--border); background: transparent; color: var(--muted);
+        border-radius: 6px; padding: 3px 8px; font: 550 11px/1 inherit; cursor: pointer;
+      }
+      .ref-tab.active { background: rgba(56,189,248,0.16); color: var(--cyan); border-color: rgba(56,189,248,0.45); }
+      .ref-img { width: 100%; border-radius: 7px; border: 1px solid var(--border); display: block; }
+
+      .bldg-list { display: flex; flex-direction: column; gap: 8px; }
+      .bldg-item {
+        display: grid; grid-template-columns: 62px 1fr; gap: 10px; align-items: center;
+        background: rgba(0, 0, 0, 0.22); border: 1px solid var(--border);
+        border-radius: 8px; padding: 7px; cursor: pointer; transition: border-color 140ms ease;
+      }
+      .bldg-item:hover { border-color: rgba(56, 189, 248, 0.5); }
+      .bldg-item img { width: 62px; height: 62px; object-fit: cover; border-radius: 6px; border: 1px solid var(--border); }
+      .bldg-name { font-weight: 650; font-size: 12px; margin-bottom: 2px; }
+      .bldg-meta { font-size: 10.8px; color: var(--muted); line-height: 1.35; }
+      .pill-ok {
+        display: inline-block; font-size: 10px; font-weight: 650; padding: 1px 6px;
+        border-radius: 999px; background: rgba(52, 211, 153, 0.16); color: var(--green);
+        border: 1px solid rgba(52, 211, 153, 0.35); margin-left: 5px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app" class="app">
+      <header class="topbar">
+        <div class="brand">
+          <div class="dot-live"></div>
+          <div class="title">Aerial Sky-View Village · Pure Clay Co-Evolution</div>
+          <div class="subtitle">16:9 Drone Photo → DepthPro2-S PLY → VLM Manifest → 5× kitlib Gen 0–2 (100/100 MuJoCo) + Full Site</div>
+        </div>
+        <div class="gen-bar">
+          <button class="gen-btn" data-gen="0">Gen 0 · Massing</button>
+          <button class="gen-btn" data-gen="1">Gen 1 · Booleans</button>
+          <button class="gen-btn" data-gen="2">Gen 2 · Sculpted</button>
+          <button class="gen-btn" data-gen="3">Gen 3 · Craft + Rocks</button>
+          <button class="gen-btn active" data-gen="4">Gen 4 · Walk-In + Interiors</button>
+        </div>
+      </header>
+
+      <div class="main">
+        <div class="viewport" id="viewport">
+          <div class="vp-badge" id="vp-badge">
+            <span>Stage: <strong id="st-gen">Gen 4</strong></span>
+            <span class="m">Tris: <strong id="st-tris">—</strong></span>
+            <span class="m">Buildings: <strong>5 (0 clips · 0mm float)</strong></span>
+            <span class="m">Site: <strong>3 Roads · 3 Walls · 3 Fences · 10 Rocks · 8 Props</strong></span>
+            <span class="m">GI: <strong id="st-gi">Fast-SDF GI</strong></span>
+            <span class="m">DepthPro2 Splats: <strong id="st-splats">OFF</strong></span>
+            <span class="m" id="st-morton-wrap" style="display:none">Memory: <strong id="st-morton">236K Morton voxels</strong></span>
+          </div>
+          <div class="walk-hud" id="walk-hud">
+            <strong>WALK MODE</strong>
+            <span>WASD / Arrows move · Shift sprint · Mouse look · E door · ESC unlock · F orbit</span>
+          </div>
+          <div class="crosshair" id="crosshair"></div>
+          <div class="door-prompt" id="door-prompt">
+            <kbd>E</kbd>
+            <span id="door-prompt-text">Open Door</span>
+          </div>
+          <div class="vp-controls">
+            <button class="ctrl-btn" id="btn-walk-mode" title="Toggle First-Person Walk Mode (F)">Walk (WASD)</button>
+            <button class="ctrl-btn on" id="btn-cam-sky">Sky View (Match)</button>
+            <button class="ctrl-btn" id="btn-cam-hero">Street Hero</button>
+            <button class="ctrl-btn" id="btn-cam-top">Overhead</button>
+            <button class="ctrl-btn on" id="btn-fast-gi" title="Toggle real-time Fast-SDF-AO + Diffuse Multi-Bounce GI">Fast-SDF GI: ON</button>
+            <label class="ctrl-btn" style="display:inline-flex;align-items:center;gap:6px;cursor:default">
+              <span>Sun</span>
+              <input id="sun-slider" type="range" min="12" max="75" value="44" style="width:68px;accent-color:#38bdf8;cursor:pointer" />
+            </label>
+            <button class="ctrl-btn" id="btn-world-memory">World Memory</button>
+            <button class="ctrl-btn" id="btn-splat">3D Depth-Splat PLY</button>
+            <button class="ctrl-btn on-amber" id="btn-clay-mode">Pure Gypsum Clay</button>
+            <button class="ctrl-btn" id="btn-bg">Dark Studio</button>
+          </div>
+        </div>
+
+        <aside class="sidebar">
+          <div class="card">
+            <div class="card-h">
+              <div class="card-t">Sky-View Reference & Lift</div>
+              <div class="ref-tabs">
+                <button class="ref-tab active" data-ref="/village-aerial/sky_view.png">Sky View</button>
+                <button class="ref-tab" data-ref="/village-aerial/sky_detected.png">BBoxes</button>
+                <button class="ref-tab" data-ref="/village-aerial/sky_depth.png">DepthPro2</button>
+              </div>
+            </div>
+            <img id="ref-img" class="ref-img" src="/village-aerial/sky_view.png" alt="Sky view reference" />
+          </div>
+
+          <div class="card">
+            <div class="card-h">
+              <div class="card-t">5 Decomposed Procedural Buildings</div>
+              <span style="font-size: 10.5px; color: var(--muted)">Click to focus</span>
+            </div>
+            <div id="bldg-list" class="bldg-list"></div>
+          </div>
+        </aside>
+      </div>
+    </div>
+    <script type="module" src="/src/coevolution/village_aerial.ts"></script>
+  </body>
+</html>

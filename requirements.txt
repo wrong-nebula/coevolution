@@ -1,0 +1,15 @@
+numpy>=1.26
+scipy>=1.13
+Pillow>=10.0
+opencv-python-headless>=4.9
+trimesh>=4.0
+scikit-image>=0.24
+xatlas>=0.0.9
+manifold3d>=3.0
+coacd>=1.0.5
+mujoco>=3.2
+pytest>=8.0
+hypothesis>=6.100
+# Optional local neural perception backends (see coevolution/setup_mapanything_env.sh):
+# torch
+# transformers
