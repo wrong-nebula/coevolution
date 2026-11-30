@@ -71,7 +71,7 @@ Shape parameters:
 Strict craft rules:
 1. ZERO floating parts: every added/moved part must physically embed >=0.02m into its supporting part or ground Z=0.
 2. Exploit `mirror` ("x","y","xy") and `radial_array` so 12-24 repeated mullions, brackets, balusters, bolts, or ribs cost ONE single JSON entry!
-3. Keep each delta focused and crisp (3 to 9 high-impact part upserts or boolean carves per generation).
+3. Keep each delta focused and crisp (3 to 8 high-impact part upserts or boolean carves per generation). Emit compact JSON with minimal whitespace.
 4. Never delete primary structural massing unless replacing it in the same patch with a higher-craft version."""
 
 
@@ -96,48 +96,63 @@ def _call_openrouter_json(
     model: str,
     messages: list[dict[str, Any]],
     effort: str = "low",
-    max_tokens: int = 1600,
-    timeout: int = 150,
+    max_tokens: int = 8192,
+    timeout: int = 180,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    payload: dict[str, Any] = {
-        "model": model,
-        "messages": messages,
-        "temperature": 0.2,
-        "max_tokens": int(max_tokens),
-        "reasoning": {"effort": effort},
-    }
-    req = urllib.request.Request(
-        "https://openrouter.ai/api/v1/chat/completions",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": "https://github.com/wrong-nebula/coevolution",
-            "X-Title": "Co-Evolution Blender Delta Sculptor",
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    choice = data["choices"][0]["message"]
-    content = choice.get("content", "")
-    if isinstance(content, list):
-        content = "\n".join(str(p.get("text", "")) for p in content if isinstance(p, dict))
-    usage = data.get("usage", {}) or {}
-    return extract_json_payload(str(content)), usage
+    last_err: Exception | None = None
+    for attempt in range(2):
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "temperature": 0.2,
+            "max_tokens": int(max_tokens),
+            "reasoning": {"effort": effort},
+        }
+        if attempt == 0:
+            payload["response_format"] = {"type": "json_object"}
+        req = urllib.request.Request(
+            "https://openrouter.ai/api/v1/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "HTTP-Referer": "https://github.com/wrong-nebula/coevolution",
+                "X-Title": "Co-Evolution Blender Delta Sculptor",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            choice0 = data["choices"][0]
+            msg = choice0["message"]
+            content = msg.get("content", "") or ""
+            if isinstance(content, list):
+                content = "\n".join(str(p.get("text", "")) for p in content if isinstance(p, dict))
+            usage = data.get("usage", {}) or {}
+            if not str(content).strip():
+                raise ValueError(f"Empty content (finish_reason={choice0.get('finish_reason')}, usage={usage})")
+            return extract_json_payload(str(content)), usage
+        except Exception as exc:
+            last_err = exc
+    raise RuntimeError(f"OpenRouter JSON call failed after retries: {last_err}")
 
 
 def _extract_usage_summary(usage: dict[str, Any]) -> dict[str, int]:
     pt = int(usage.get("prompt_tokens", 0) or 0)
     ct = int(usage.get("completion_tokens", 0) or 0)
     tt = int(usage.get("total_tokens", pt + ct) or (pt + ct))
-    details = usage.get("prompt_tokens_details") or {}
-    cached = int(details.get("cached_tokens", 0) or 0)
+    p_details = usage.get("prompt_tokens_details") or {}
+    c_details = usage.get("completion_tokens_details") or {}
+    cached = int(p_details.get("cached_tokens", 0) or 0)
+    reasoning = int(c_details.get("reasoning_tokens", 0) or 0)
     return {
         "prompt_tokens": pt,
         "cached_tokens": cached,
         "uncached_prompt_tokens": max(0, pt - cached),
         "completion_tokens": ct,
+        "reasoning_tokens": reasoning,
+        "json_output_tokens": max(0, ct - reasoning),
         "total_tokens": tt,
     }
 
@@ -213,13 +228,7 @@ class BlenderDeltaSculptor:
 
         sys_msg: dict[str, Any] = {
             "role": "system",
-            "content": [
-                {
-                    "type": "text",
-                    "text": BLENDER_DELTA_SYSTEM_PROMPT,
-                    "cache_control": {"type": "ephemeral"},
-                }
-            ],
+            "content": BLENDER_DELTA_SYSTEM_PROMPT,
         }
         user_msg: dict[str, Any] = {
             "role": "user",
@@ -244,7 +253,7 @@ class BlenderDeltaSculptor:
             model=self.model,
             messages=[sys_msg, user_msg],
             effort=effort,
-            max_tokens=1800,
+            max_tokens=8192,
         )
         total_usage = _extract_usage_summary(raw_usage)
         patch = _sanitize_delta_patch(raw_patch)
@@ -276,7 +285,7 @@ class BlenderDeltaSculptor:
                 model=self.model,
                 messages=[sys_msg, {"role": "assistant", "content": json.dumps(patch)}, repair_msg],
                 effort="low",
-                max_tokens=800,
+                max_tokens=2048,
             )
             ru = _extract_usage_summary(rep_usage)
             for k in total_usage:

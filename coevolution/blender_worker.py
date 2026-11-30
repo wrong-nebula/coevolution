@@ -717,21 +717,24 @@ def _audit_scene() -> dict[str, Any]:
     }
 
 
-def _configure_cycles_device(scene) -> str:
+def _configure_cycles_device(scene, allow_gpu: bool | None = None) -> str:
+    import os
     scene.render.engine = "CYCLES"
-    prefs = bpy.context.preferences.addons["cycles"].preferences
-    for backend in ("METAL", "OPTIX", "CUDA", "HIP"):
-        try:
-            prefs.compute_device_type = backend
-            prefs.get_devices()
-            gpu_devs = [d for d in prefs.devices if d.type == backend]
-            if gpu_devs:
-                for d in prefs.devices:
-                    d.use = (d.type == backend)
-                scene.cycles.device = "GPU"
-                return backend
-        except Exception:
-            continue
+    use_gpu = allow_gpu if allow_gpu is not None else (os.environ.get("COEVOLUTION_CYCLES_GPU") == "1")
+    if use_gpu:
+        prefs = bpy.context.preferences.addons["cycles"].preferences
+        for backend in ("OPTIX", "CUDA", "HIP", "METAL"):
+            try:
+                prefs.compute_device_type = backend
+                prefs.get_devices()
+                gpu_devs = [d for d in prefs.devices if d.type == backend]
+                if gpu_devs:
+                    for d in prefs.devices:
+                        d.use = (d.type == backend)
+                    scene.cycles.device = "GPU"
+                    return backend
+            except Exception:
+                continue
     scene.cycles.device = "CPU"
     return "CPU"
 
@@ -781,7 +784,10 @@ def _render_cycles(out_path: str, size: int = 960, samples: int = 48, views: lis
     scene.cycles.diffuse_bounces = 3
     scene.cycles.glossy_bounces = 3
     scene.cycles.transmission_bounces = 4
-    scene.cycles.use_persistent_data = True
+    try:
+        scene.render.use_persistent_data = True
+    except Exception:
+        pass
     scene.render.resolution_x = int(size)
     scene.render.resolution_y = int(size)
     scene.view_settings.view_transform = "AgX"
