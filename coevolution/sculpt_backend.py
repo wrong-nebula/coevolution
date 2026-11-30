@@ -17,6 +17,27 @@ from typing import Any
 import numpy as np
 import trimesh
 
+import sys
+from pathlib import Path
+
+_COEVO_DIR = str(Path(__file__).resolve().parent)
+if _COEVO_DIR not in sys.path:
+    sys.path.insert(0, _COEVO_DIR)
+
+from sds_kernel import (
+    PolyMesh,
+    arched_wall_solid,
+    bored_collar,
+    cast_housing,
+    catmull_clark_subdivide,
+    compute_fwn_normals,
+    curved_roof_tier,
+    filleted_box,
+    lathe_profile,
+    sds_cylinder,
+    sweep_profile,
+)
+
 try:
     import manifold3d as m3d
     HAS_MANIFOLD = True
@@ -130,6 +151,85 @@ def make_primitive_mesh(op: dict[str, Any]) -> trimesh.Trimesh:
             mesh = _manifold_to_trimesh(_trimesh_to_manifold(b) + _trimesh_to_manifold(c))
         else:
             mesh = trimesh.util.concatenate([b, c])
+    elif shape == "cast_housing":
+        ext = op.get("extents", [1.0, 1.0, 0.8])
+        mesh = cast_housing(
+            extents=ext,
+            boss_inset=float(op.get("boss_inset", 0.0)),
+            boss_height=float(op.get("boss_height", 0.0)),
+            wall_crease=float(op.get("wall_crease", 1.8)),
+            rim_crease=float(op.get("rim_crease", 3.0)),
+            levels=int(op.get("levels", 2)),
+            taper_top=float(op.get("taper_top", 1.0)),
+        )
+    elif shape == "filleted_box":
+        ext = op.get("extents", [1.0, 1.0, 1.0])
+        mesh = filleted_box(
+            extents=ext,
+            bevel=float(op.get("bevel", 0.03)),
+            levels=int(op.get("levels", 2)),
+            crease=float(op.get("crease", 2.4)),
+        )
+    elif shape == "sds_cylinder":
+        mesh = sds_cylinder(
+            radius=float(op.get("radius", 0.5)),
+            height=float(op.get("height", 1.0)),
+            sides=int(op.get("sides", 12)),
+            rings=int(op.get("rings", 2)),
+            rim_crease=float(op.get("rim_crease", 2.6)),
+            levels=int(op.get("levels", 2)),
+            radius_top=op.get("radius_top", None),
+        )
+    elif shape == "lathe":
+        mesh = lathe_profile(
+            profile_rz=op["profile_rz"],
+            sides=int(op.get("sides", 32)),
+            sds_levels=int(op.get("sds_levels", 0)),
+            rim_crease=float(op.get("rim_crease", 2.4)),
+            closed_loop=bool(op.get("closed_loop", False)),
+        )
+    elif shape == "bored_collar":
+        mesh = bored_collar(
+            outer_r=float(op.get("outer_r", 0.3)),
+            bore_r=float(op.get("bore_r", 0.16)),
+            length=float(op.get("length", 0.12)),
+            sides=int(op.get("sides", 24)),
+            bevel=float(op.get("bevel", 0.008)),
+            sds_levels=int(op.get("sds_levels", 0)),
+        )
+    elif shape == "sweep":
+        mesh = sweep_profile(
+            path_3d=op["path_3d"],
+            profile_2d=op["profile_2d"],
+            closed_path=bool(op.get("closed_path", False)),
+            cap_ends=bool(op.get("cap_ends", True)),
+            scale_along=op.get("scale_along", None),
+            sds_levels=int(op.get("sds_levels", 0)),
+            crease_angle=float(op.get("crease_angle", 45.0)),
+        )
+    elif shape == "curved_roof":
+        mesh = curved_roof_tier(
+            width=float(op.get("width", 4.0)),
+            depth=float(op.get("depth", 3.0)),
+            rise=float(op.get("rise", 0.9)),
+            top_width=op.get("top_width", None),
+            top_depth=op.get("top_depth", None),
+            sag=float(op.get("sag", 0.28)),
+            corner_lift=float(op.get("corner_lift", 0.24)),
+            thickness=float(op.get("thickness", 0.16)),
+            nx=int(op.get("nx", 16)),
+            ny=int(op.get("ny", 12)),
+        )
+    elif shape == "arched_wall":
+        mesh = arched_wall_solid(
+            width=float(op.get("width", 4.0)),
+            height=float(op.get("height", 3.0)),
+            thickness=float(op.get("thickness", 0.45)),
+            arch_span=float(op.get("arch_span", 1.8)),
+            arch_spring=float(op.get("arch_spring", 1.4)),
+            arch_rise=op.get("arch_rise", None),
+            segments=int(op.get("segments", 20)),
+        )
     elif shape == "mesh":
         mesh = _to_trimesh(op["mesh_path"])
     else:
@@ -231,6 +331,34 @@ class UniversalManifoldSculptor:
                     cur_mesh = trimesh.Trimesh(vertices=v, faces=cur_mesh.faces.copy(), process=True)
                     if HAS_MANIFOLD:
                         cur_mf = _trimesh_to_manifold(cur_mesh)
+                elif kind == "subdivide":
+                    # Catmull-Clark SDS with Chaikin semi-sharp creases & limit projection
+                    if HAS_MANIFOLD and cur_mf is not None:
+                        cur_mesh = _manifold_to_trimesh(cur_mf)
+                    pm = PolyMesh(
+                        vertices=np.asarray(cur_mesh.vertices, dtype=np.float64),
+                        faces=[list(map(int, f)) for f in cur_mesh.faces],
+                    )
+                    crease_s = float(op.get("crease", 2.0))
+                    if crease_s > 0.0:
+                        pm.crease_by_angle(crease_s, min_angle_deg=float(op.get("min_angle_deg", 35.0)))
+                    sds = catmull_clark_subdivide(
+                        pm,
+                        levels=int(op.get("levels", 1)),
+                        crease_method=str(op.get("crease_method", "chaikin")),
+                        limit=bool(op.get("limit", True)),
+                    )
+                    cur_mesh = sds.to_trimesh(compute_fwn=True)
+                    if HAS_MANIFOLD:
+                        cur_mf = _trimesh_to_manifold(cur_mesh)
+                elif kind == "smooth_fwn":
+                    if HAS_MANIFOLD and cur_mf is not None:
+                        cur_mesh = _manifold_to_trimesh(cur_mf)
+                    cur_mesh._cache["vertex_normals"] = compute_fwn_normals(
+                        cur_mesh,
+                        angle_deg=float(op.get("angle_deg", 55.0)),
+                        weighting=str(op.get("weighting", "areaSq")),
+                    )
                 else:
                     raise ValueError(f"Unknown sculpt op: {kind}")
 

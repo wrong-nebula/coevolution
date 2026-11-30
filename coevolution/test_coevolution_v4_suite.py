@@ -1017,4 +1017,92 @@ def test_coacd_watertight_perforated_wall_no_sigabrt():
         assert not inside, "Window opening was blocked by a convex hull!"
 
 
+# ===========================================================================
+# Wave 5: High-Craft SDS / Chaikin Creases / Lathe / Sweep / Vision Sculptor
+# ===========================================================================
+
+def test_sds_catmull_clark_chaikin_creases_and_limit_surface():
+    from sds_kernel import catmull_clark_subdivide, quad_box
+
+    box_smooth = quad_box([2.0, 2.0, 2.0])
+    sds_smooth = catmull_clark_subdivide(box_smooth, levels=2, crease_method="chaikin", limit=True).to_trimesh()
+    assert sds_smooth.is_watertight
+    assert sds_smooth.volume > 2.0
+
+    box_sharp = quad_box([2.0, 2.0, 2.0])
+    box_sharp.crease_by_angle(sharpness=4.0, min_angle_deg=45.0)
+    sds_sharp = catmull_clark_subdivide(box_sharp, levels=2, crease_method="chaikin", limit=True).to_trimesh()
+    assert sds_sharp.is_watertight
+    # Creased Chaikin box retains nearly full 2x2x2=8.0 volume vs rounded smooth cube
+    assert sds_sharp.volume > sds_smooth.volume * 1.4
+    assert sds_sharp.volume > 7.4
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        {"shape": "cast_housing", "extents": [1.2, 1.0, 0.8], "boss_inset": 0.15, "boss_height": 0.18, "taper_top": 0.85, "levels": 2},
+        {"shape": "filleted_box", "extents": [1.4, 0.9, 0.7], "bevel": 0.06, "levels": 2},
+        {"shape": "sds_cylinder", "radius": 0.5, "radius_top": 0.35, "height": 1.2, "sides": 12, "levels": 2},
+        {"shape": "lathe", "profile_rz": [[0.0, 0.0], [0.5, 0.0], [0.55, 0.2], [0.35, 0.5], [0.42, 0.7], [0.0, 0.8]], "sides": 24, "sds_levels": 1},
+        {"shape": "bored_collar", "outer_r": 0.4, "bore_r": 0.22, "length": 0.16, "sides": 24, "bevel": 0.015},
+        {"shape": "sweep", "path_3d": [[0, 0, 0], [0, 0.3, 0.5], [0, 0.8, 0.9], [0, 1.3, 1.0]], "profile_2d": [[-0.08, -0.06], [0.08, -0.06], [0.08, 0.06], [-0.08, 0.06]], "sds_levels": 1},
+        {"shape": "curved_roof", "width": 3.6, "depth": 2.8, "rise": 0.85, "sag": 0.3, "corner_lift": 0.22, "thickness": 0.14},
+        {"shape": "arched_wall", "width": 3.2, "height": 2.6, "thickness": 0.4, "arch_span": 1.4, "arch_spring": 1.2, "arch_rise": 0.65},
+    ],
+)
+def test_sculpt_backend_high_craft_sds_primitives_watertight(spec: dict):
+    from sculpt_backend import make_primitive_mesh
+
+    m = make_primitive_mesh(spec)
+    assert len(m.faces) >= 24
+    assert m.is_watertight, f"Shape {spec['shape']} was not watertight!"
+    assert m.volume > 0.0
+
+
+def test_sculpt_backend_subdivide_and_fwn_ops():
+    from sculpt_backend import UniversalManifoldSculptor
+
+    base = trimesh.creation.box(extents=[1.5, 1.5, 1.5])
+    sculptor = UniversalManifoldSculptor()
+    out, rep = sculptor.apply_operations(
+        base,
+        [
+            {"op": "union", "shape": "bored_collar", "center": [0.0, 0.0, 0.82], "outer_r": 0.5, "bore_r": 0.28, "length": 0.2},
+            {"op": "subdivide", "levels": 1, "crease": 2.5},
+            {"op": "smooth_fwn", "angle_deg": 55.0},
+        ],
+    )
+    assert rep.operations_applied == 3
+    assert rep.is_watertight
+    assert len(out.faces) > len(base.faces) * 4
+
+
+def test_vision_sculptor_json_extraction_and_dry_run_ops():
+    from vision_sculptor import VisionManifoldSculptor, extract_json_payload, sanitize_operations
+
+    raw = 'Here is the plan:\n```json\n{"rationale":"Add curved roof and collar","operations":[{"op":"union","shape":"curved_roof","center":[0,0,1.2],"width":3.0,"depth":2.4,"rise":0.6},{"op":"bogus","shape":"box"}]}\n```'
+    parsed = extract_json_payload(raw)
+    assert parsed["rationale"] == "Add curved roof and collar"
+    clean = sanitize_operations(parsed["operations"])
+    assert len(clean) == 1
+    assert clean[0]["shape"] == "curved_roof"
+
+    base = trimesh.creation.box(extents=[2.0, 1.6, 1.4])
+    base.apply_translation([0.0, 0.0, 0.7])
+    vs = VisionManifoldSculptor(model="offline-dry-run")
+    res = vs.sculpt_mesh(
+        base,
+        prompt="traditional gatehouse with curved sori roof",
+        precomputed_ops=[
+            {"op": "union", "shape": "curved_roof", "center": [0.0, 0.0, 1.4], "width": 3.0, "depth": 2.4, "rise": 0.65, "corner_lift": 0.22},
+            {"op": "union", "shape": "filleted_box", "center": [0.0, 0.0, 0.12], "extents": [2.4, 2.0, 0.24], "bevel": 0.03, "levels": 1},
+        ],
+    )
+    assert res.report.operations_applied == 2
+    assert res.report.is_watertight
+    assert res.mesh.volume > base.volume + 0.3
+
+
+
 
