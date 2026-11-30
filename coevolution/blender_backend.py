@@ -170,11 +170,49 @@ class BlenderManifoldBackend:
             "booleans": booleans or [],
         })
 
-    def audit_scene(self) -> dict[str, Any]:
-        return self.request({"cmd": "audit_scene"})
+    def audit_scene(
+        self,
+        *,
+        check_clipping: bool = True,
+        clip_depth_m: float = 0.08,
+        strict_clipping: bool = False,
+    ) -> dict[str, Any]:
+        return self.request({
+            "cmd": "audit_scene",
+            "check_clipping": bool(check_clipping),
+            "clip_depth_m": float(clip_depth_m),
+            "strict_clipping": bool(strict_clipping),
+        })
 
     def get_state_digest(self) -> dict[str, Any]:
         return self.request({"cmd": "get_state_digest"})
+
+    def unwrap_uvs(self, *, angle_limit_deg: float = 52.0, island_margin: float = 0.008) -> dict[str, Any]:
+        return self.request({
+            "cmd": "unwrap_uvs",
+            "angle_limit_deg": float(angle_limit_deg),
+            "island_margin": float(island_margin),
+        })
+
+    def bake_pbr_maps(
+        self,
+        out_dir: Path | str,
+        *,
+        size: int = 1024,
+        samples: int = 16,
+        margin_px: int = 16,
+        maps: list[str] | None = None,
+        reuse_uv: bool = False,
+    ) -> dict[str, Any]:
+        return self.request({
+            "cmd": "bake_pbr_maps",
+            "out_dir": str(Path(out_dir).resolve()),
+            "size": int(size),
+            "samples": int(samples),
+            "margin_px": int(margin_px),
+            "maps": maps or ["ao", "normal"],
+            "reuse_uv": bool(reuse_uv),
+        })
 
     def save_snapshot(self, path: Path | str) -> dict[str, Any]:
         return self.request({"cmd": "save_snapshot", "path": str(Path(path).resolve())})

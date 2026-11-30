@@ -31,6 +31,12 @@ from typing import Any
 import bpy
 import bmesh
 from mathutils import Euler, Matrix, Vector
+from mathutils.bvhtree import BVHTree
+
+_WORKER_DIR = str(Path(__file__).resolve().parent)
+if _WORKER_DIR not in sys.path:
+    sys.path.insert(0, _WORKER_DIR)
+from blender_presets import build_preset_object
 
 SENTINEL = "__COEVO_JSON__:"
 
@@ -582,6 +588,8 @@ def _build_part_spec(spec: dict[str, Any], materials: dict[str, Any]) -> list[bp
             created_all.append(_create_fender_arch(pid, inst, mat))
         elif shape == "text_3d":
             created_all.append(_create_text_3d(pid, inst, mat))
+        elif shape in ("gn_preset", "preset"):
+            created_all.append(build_preset_object(pid, inst, mat))
         else:
             raise ValueError(f"Unsupported Blender part shape: {shape}")
     return created_all
@@ -639,8 +647,13 @@ def _convert_all_to_mesh() -> list[bpy.types.Object]:
     return [o for o in bpy.context.scene.objects if o.type == "MESH"]
 
 
-def _audit_scene() -> dict[str, Any]:
-    """<50ms deterministic pre-VLM geometric gate inside Blender."""
+def _audit_scene(
+    *,
+    check_clipping: bool = True,
+    clip_depth_m: float = 0.08,
+    strict_clipping: bool = False,
+) -> dict[str, Any]:
+    """<50ms deterministic pre-VLM geometric gate inside Blender (manifold + normals + floating + BVHTree clipping)."""
     t0 = time.perf_counter()
     deps = bpy.context.evaluated_depsgraph_get()
     objs = [o for o in bpy.context.scene.objects if o.type in ("MESH", "CURVE", "FONT")]
@@ -649,7 +662,10 @@ def _audit_scene() -> dict[str, Any]:
     total_verts = 0
     total_tris = 0
     non_manifold_objs = []
+    auto_fixed = []
     boxes = []
+    bvhs: list[BVHTree | None] = []
+
     for o in objs:
         ev = o.evaluated_get(deps)
         mesh = ev.to_mesh()
@@ -662,6 +678,25 @@ def _audit_scene() -> dict[str, Any]:
         bad_edges = sum(1 for e in bm.edges if not e.is_manifold)
         if bad_edges > 0:
             non_manifold_objs.append({"name": o.name, "non_manifold_edges": bad_edges})
+        elif len(bm.faces) >= 4:
+            # Zero-token auto-repair of inverted normals on closed meshes
+            try:
+                if bm.calc_volume(signed=True) < -1e-6 and o.type == "MESH" and len(o.modifiers) == 0:
+                    bm_live = bmesh.new()
+                    bm_live.from_mesh(o.data)
+                    bmesh.ops.recalc_face_normals(bm_live, faces=bm_live.faces)
+                    bm_live.to_mesh(o.data)
+                    bm_live.free()
+                    o.data.update()
+                    auto_fixed.append(f"recalc_normals:{o.name}")
+            except Exception:
+                pass
+
+        bvh = None
+        if check_clipping and len(bm.faces) > 0:
+            bm.transform(o.matrix_world)
+            bvh = BVHTree.FromBMesh(bm)
+        bvhs.append(bvh)
         bm.free()
         ev.to_mesh_clear()
 
@@ -675,7 +710,7 @@ def _audit_scene() -> dict[str, Any]:
             mx.x, mx.y, mx.z = max(mx.x, wc.x), max(mx.y, wc.y), max(mx.z, wc.z)
         boxes.append((o.name, omin, omax))
 
-    # Fast AABB connectivity graph to flag truly floating/detached components before spending VLM tokens!
+    # Fast AABB connectivity graph + exact BVHTree cross-part clipping detection
     n = len(boxes)
     parent = list(range(n))
 
@@ -686,16 +721,37 @@ def _audit_scene() -> dict[str, Any]:
         return i
 
     eps = 0.03
+    clip_pairs = []
+    severe_clips = []
     for i in range(n):
-        _, a0, a1 = boxes[i]
+        nm_a, a0, a1 = boxes[i]
+        base_a = nm_a.split("__")[0]
         for j in range(i + 1, n):
-            _, b0, b1 = boxes[j]
+            nm_b, b0, b1 = boxes[j]
             if (a0.x - eps <= b1.x and a1.x + eps >= b0.x and
                 a0.y - eps <= b1.y and a1.y + eps >= b0.y and
                 a0.z - eps <= b1.z and a1.z + eps >= b0.z):
                 ri, rj = find(i), find(j)
                 if ri != rj:
                     parent[rj] = ri
+                # Skip sibling instances from the same mirror/radial_array family
+                if check_clipping and base_a != nm_b.split("__")[0] and bvhs[i] is not None and bvhs[j] is not None:
+                    ox = min(a1.x, b1.x) - max(a0.x, b0.x)
+                    oy = min(a1.y, b1.y) - max(a0.y, b0.y)
+                    oz = min(a1.z, b1.z) - max(a0.z, b0.z)
+                    min_ov = min(ox, oy, oz)
+                    if min_ov > 0.006:
+                        pairs = bvhs[i].overlap(bvhs[j])
+                        if len(pairs) >= 4:
+                            rec = {
+                                "a": nm_a,
+                                "b": nm_b,
+                                "tri_pairs": len(pairs),
+                                "min_overlap_m": round(float(min_ov), 3),
+                            }
+                            clip_pairs.append(rec)
+                            if min_ov >= clip_depth_m:
+                                severe_clips.append(rec)
 
     comps: dict[int, list[str]] = {}
     for i, (nm, _, _) in enumerate(boxes):
@@ -703,8 +759,15 @@ def _audit_scene() -> dict[str, Any]:
     largest = max((len(v) for v in comps.values()), default=0)
     floating = [v for v in comps.values() if len(v) < largest] if len(comps) > 1 else []
 
+    clip_pairs.sort(key=lambda r: (r["min_overlap_m"], r["tri_pairs"]), reverse=True)
+    severe_clips.sort(key=lambda r: (r["min_overlap_m"], r["tri_pairs"]), reverse=True)
+
+    passed = len(non_manifold_objs) == 0 and len(floating) == 0 and n > 0
+    if strict_clipping and len(severe_clips) > 0:
+        passed = False
+
     return {
-        "passed": len(non_manifold_objs) == 0 and len(floating) == 0 and n > 0,
+        "passed": passed,
         "objects": n,
         "verts": total_verts,
         "tris": total_tris,
@@ -713,7 +776,126 @@ def _audit_scene() -> dict[str, Any]:
         "non_manifold_objects": non_manifold_objs[:10],
         "connected_components": len(comps),
         "floating_islands": floating[:10],
+        "clip_pairs": clip_pairs[:16],
+        "severe_clips": severe_clips[:10],
+        "auto_fixed": auto_fixed,
         "audit_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+
+def _unwrap_uvs(angle_limit_deg: float = 52.0, island_margin: float = 0.008) -> dict[str, Any]:
+    """Seam-aware Blender-native global UV unwrap across all scene meshes (for `--uv-mode preserve`)."""
+    t0 = time.perf_counter()
+    meshes = _convert_all_to_mesh()
+    for obj in meshes:
+        if obj.modifiers:
+            _bake_modifiers_to_mesh(obj)
+        if not obj.data.uv_layers:
+            obj.data.uv_layers.new(name="UVMap")
+    if not meshes:
+        return {"objects": 0, "uv_sec": 0.0}
+
+    bpy.ops.object.select_all(action="DESELECT")
+    for obj in meshes:
+        obj.select_set(True)
+    bpy.context.view_layer.objects.active = meshes[0]
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_all(action="SELECT")
+    bpy.ops.uv.smart_project(
+        angle_limit=math.radians(float(angle_limit_deg)),
+        island_margin=float(island_margin),
+        scale_to_bounds=False,
+    )
+    try:
+        bpy.ops.uv.pack_islands(rotate=True, scale=True, margin=float(island_margin))
+    except Exception:
+        pass
+    bpy.ops.object.mode_set(mode="OBJECT")
+    return {
+        "objects": len(meshes),
+        "uv_sec": round(time.perf_counter() - t0, 3),
+    }
+
+
+def _bake_pbr_maps(
+    out_dir: str,
+    *,
+    size: int = 1024,
+    samples: int = 16,
+    margin_px: int = 16,
+    maps: list[str] | None = None,
+    reuse_uv: bool = False,
+) -> dict[str, Any]:
+    """Bake Cycles raytraced cavity AO and tangent-space Normal maps onto the scene's UV0 atlas."""
+    t0 = time.perf_counter()
+    req_maps = [str(m).lower() for m in (maps or ["ao", "normal"])]
+    out_p = Path(out_dir)
+    out_p.mkdir(parents=True, exist_ok=True)
+
+    meshes = [o for o in bpy.context.scene.objects if o.type == "MESH"]
+    needs_uv = (not reuse_uv) or (not meshes) or any(not o.data.uv_layers for o in meshes)
+    uv_info = _unwrap_uvs() if needs_uv else {"objects": len(meshes), "uv_sec": 0.0, "reused": True}
+    meshes = [o for o in bpy.context.scene.objects if o.type == "MESH"]
+    if not meshes:
+        return {"files": {}, "bake_sec": 0.0}
+
+    scene = bpy.context.scene
+    dev = _configure_cycles_device(scene)
+    scene.cycles.samples = int(samples)
+    scene.render.bake.margin = int(margin_px)
+    scene.render.bake.use_clear = True
+
+    # Ensure every mesh has a material with an active Image Texture bake target node
+    baked_files: dict[str, str] = {}
+
+    bpy.ops.object.select_all(action="DESELECT")
+    for obj in meshes:
+        obj.select_set(True)
+        if not obj.data.materials:
+            obj.data.materials.append(_ensure_material("__coevo_bake_default"))
+    bpy.context.view_layer.objects.active = meshes[0]
+
+    for mtype in req_maps:
+        if mtype not in ("ao", "normal"):
+            continue
+        img = bpy.data.images.new(name=f"__coevo_bake_{mtype}", width=int(size), height=int(size), alpha=False)
+        if mtype == "normal":
+            try:
+                img.colorspace_settings.name = "Non-Color"
+            except Exception:
+                pass
+        temp_nodes = []
+        seen_mats = set()
+        for obj in meshes:
+            for mat in obj.data.materials:
+                if mat is None or mat.name in seen_mats:
+                    continue
+                seen_mats.add(mat.name)
+                mat.use_nodes = True
+                nt = mat.node_tree
+                tn = nt.nodes.new("ShaderNodeTexImage")
+                tn.image = img
+                nt.nodes.active = tn
+                temp_nodes.append((nt, tn))
+
+        bake_kind = "AO" if mtype == "ao" else "NORMAL"
+        bpy.ops.object.bake(type=bake_kind)
+        fp = out_p / f"{mtype}.png"
+        img.filepath_raw = str(fp)
+        img.file_format = "PNG"
+        img.save()
+        baked_files[mtype] = str(fp)
+
+        for nt, tn in temp_nodes:
+            nt.nodes.remove(tn)
+        bpy.data.images.remove(img)
+
+    return {
+        "device": dev,
+        "size": int(size),
+        "uv": uv_info,
+        "files": baked_files,
+        "bake_sec": round(time.perf_counter() - t0, 3),
     }
 
 
@@ -1010,10 +1192,39 @@ def _handle_request(req: dict[str, Any], materials: dict[str, Any]) -> dict[str,
         }
 
     if cmd == "audit_scene":
-        return {"ok": True, **_audit_scene()}
+        return {
+            "ok": True,
+            **_audit_scene(
+                check_clipping=bool(req.get("check_clipping", True)),
+                clip_depth_m=float(req.get("clip_depth_m", 0.08)),
+                strict_clipping=bool(req.get("strict_clipping", False)),
+            ),
+        }
 
     if cmd == "get_state_digest":
         return {"ok": True, **_get_state_digest()}
+
+    if cmd == "unwrap_uvs":
+        return {
+            "ok": True,
+            **_unwrap_uvs(
+                angle_limit_deg=float(req.get("angle_limit_deg", 52.0)),
+                island_margin=float(req.get("island_margin", 0.008)),
+            ),
+        }
+
+    if cmd == "bake_pbr_maps":
+        return {
+            "ok": True,
+            **_bake_pbr_maps(
+                str(req["out_dir"]),
+                size=int(req.get("size", 1024)),
+                samples=int(req.get("samples", 16)),
+                margin_px=int(req.get("margin_px", 16)),
+                maps=req.get("maps"),
+                reuse_uv=bool(req.get("reuse_uv", False)),
+            ),
+        }
 
     if cmd == "save_snapshot":
         snap_path = Path(str(req["path"]))

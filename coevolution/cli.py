@@ -236,9 +236,15 @@ def cmd_bake(args: argparse.Namespace) -> int:
         args.out_dir,
         "--atlas",
         str(args.atlas),
+        "--uv-mode",
+        args.uv_mode,
     ]
     if args.details:
         cmd.extend(["--details", args.details])
+    if args.external_ao:
+        cmd.extend(["--external-ao", args.external_ao])
+    if args.external_normal:
+        cmd.extend(["--external-normal", args.external_normal])
     return _run(cmd)
 
 
@@ -334,6 +340,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--out-dir", required=True)
     s.add_argument("--details", default="")
     s.add_argument("--atlas", type=int, default=2048)
+    s.add_argument("--uv-mode", choices=["xatlas", "planar", "preserve"], default="xatlas")
+    s.add_argument("--external-ao", default="")
+    s.add_argument("--external-normal", default="")
     s.set_defaults(func=cmd_bake)
 
     s = sub.add_parser("offline-v3", help="Run full $0 offline v3 perception + proposal + hull + bake pass on existing views")

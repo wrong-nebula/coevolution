@@ -134,6 +134,9 @@ def parse_glb(glb_path: Path):
             else:
                 wnrm = None
 
+            has_uv = "TEXCOORD_0" in attrs
+            uv0 = read_acc(attrs["TEXCOORD_0"]).astype(np.float32) if has_uv else None
+
             slot = node_slot
             if not slot and "material" in prim and 0 <= int(prim["material"]) < len(materials):
                 mat_name = str(materials[int(prim["material"])].get("name", "")).strip()
@@ -154,14 +157,17 @@ def parse_glb(glb_path: Path):
                     continue
                 fn /= (2.0 * area)
                 tri_n = np.stack([wnrm[i0], wnrm[i1], wnrm[i2]], axis=0) if wnrm is not None else np.stack([fn, fn, fn], axis=0)
-                target.append({
+                rec = {
                     "p": np.stack([p0, p1, p2], axis=0),
                     "n": tri_n,
                     "fn": fn,
                     "area": area,
                     "slot": slot,
                     "part_id": part_id,
-                })
+                }
+                if uv0 is not None:
+                    rec["uv"] = np.stack([uv0[i0], uv0[i1], uv0[i2]], axis=0)
+                target.append(rec)
     return opaque_tris, glass_tris
 
 

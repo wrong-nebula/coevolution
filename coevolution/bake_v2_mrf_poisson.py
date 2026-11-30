@@ -553,6 +553,35 @@ def unwrap_mesh_xatlas(
     }
 
 
+def preserve_existing_uvs(tris: list[dict], atlas_size: int = 2048) -> float:
+    """Validate and preserve pre-authored TEXCOORD_0 UVs (e.g. from Blender seam-aware unwrap).
+
+    Returns estimated texel density in pixels per meter. Raises ValueError if any triangle
+    is missing `uv` or if total UV area is degenerate.
+    """
+    if not tris:
+        return 0.0
+    total_a3d = 0.0
+    total_auv = 0.0
+    for tr in tris:
+        uv = tr.get("uv")
+        if uv is None:
+            raise ValueError("Input GLB is missing TEXCOORD_0 on one or more opaque triangles")
+        uv_arr = np.asarray(uv, dtype=np.float32)
+        if uv_arr.shape != (3, 2) or not np.all(np.isfinite(uv_arr)):
+            raise ValueError("Invalid non-finite TEXCOORD_0 UV coordinates")
+        uv_arr = np.clip(uv_arr, 0.0, 1.0)
+        tr["uv"] = uv_arr
+        e1 = uv_arr[1] - uv_arr[0]
+        e2 = uv_arr[2] - uv_arr[0]
+        auv = 0.5 * abs(float(e1[0] * e2[1] - e1[1] * e2[0]))
+        total_auv += auv
+        total_a3d += float(tr["area"])
+    if total_auv <= 1e-8:
+        raise ValueError("Preserved TEXCOORD_0 UVs have zero surface area")
+    return float(math.sqrt(total_auv / max(total_a3d, 1e-8)) * float(atlas_size))
+
+
 def pack_xatlas_charts(tris: list[dict], seen: np.ndarray | None = None, atlas_size: int = 2048, pad_px: int = 4) -> float:
     """Conformal `xatlas` UV pack for baker triangle list, with graceful fallback to planar shelf-packing."""
     if xatlas is None:
@@ -993,7 +1022,14 @@ def main():
     ap.add_argument("--ma-conf-floor", type=float, default=0.03, help="v3: weight multiplier kept for unconfirmed pixels so texels only they see still get paint")
     ap.add_argument("--micro-grain-mm", type=float, default=0.8, help="v3: peak luminance micro-grain folded into the metric height")
     ap.add_argument("--bake-glass", action="store_true", help="Bake glass slot triangles into the opaque UV atlas with glossy PBR sheen")
-    ap.add_argument("--uv-mode", choices=("xatlas", "planar"), default="xatlas", help="UV unwrapping mode: conformal xatlas (default) or legacy planar shelf-packing")
+    ap.add_argument(
+        "--uv-mode",
+        choices=("xatlas", "planar", "preserve"),
+        default="xatlas",
+        help="UV unwrapping mode: conformal xatlas (default), legacy planar shelf-packing, or preserve existing GLB TEXCOORD_0 (e.g. Blender seam-aware unwrap)",
+    )
+    ap.add_argument("--external-ao", default=None, help="Optional UV0-aligned cavity AO PNG (e.g. Cycles-baked in Blender) to fuse into orm.png")
+    ap.add_argument("--external-normal", default=None, help="Optional UV0-aligned tangent-space normal PNG (e.g. Cycles-baked in Blender) to whiteout-blend with relief normals")
     ap.add_argument("--poisson-solver", choices=("sparse", "jacobi"), default="sparse", help="Screened-Poisson seam solver: exact float32 sparse linear (default) or legacy 512² 8-bit Jacobi")
     ap.add_argument("--material-map", default=None, help="Optional JSON file mapping material slot names to MATERIAL_PROFILES names or PBR override dicts")
     args = ap.parse_args()
@@ -1028,7 +1064,23 @@ def main():
         glass_tris = []
     seen_tris = mark_seen_triangles(opaque_tris, views, views_dir)
     uv_mode_used = args.uv_mode
-    if args.uv_mode == "xatlas" and xatlas is not None:
+    if args.uv_mode == "preserve":
+        try:
+            px_per_m = preserve_existing_uvs(opaque_tris, args.atlas)
+        except Exception as e:
+            print(f"[bake_v2 preserve-uv fallback -> xatlas] {e}")
+            if xatlas is not None:
+                try:
+                    uv_mode_used = "xatlas"
+                    px_per_m = pack_xatlas_charts(opaque_tris, seen_tris, args.atlas)
+                except Exception as e2:
+                    print(f"[bake_v2 xatlas fallback -> planar] {e2}")
+                    uv_mode_used = "planar"
+                    px_per_m = pack_visibility_weighted_charts(opaque_tris, seen_tris, args.atlas)
+            else:
+                uv_mode_used = "planar"
+                px_per_m = pack_visibility_weighted_charts(opaque_tris, seen_tris, args.atlas)
+    elif args.uv_mode == "xatlas" and xatlas is not None:
         try:
             px_per_m = pack_xatlas_charts(opaque_tris, seen_tris, args.atlas)
         except Exception as e:
@@ -1540,12 +1592,32 @@ def main():
     n_vec /= np.maximum(np.linalg.norm(n_vec, axis=-1, keepdims=True), 1e-6)
     if metric_pom is not None:
         n_vec = n_metric     # v3: normals from the metric height field at its true physical slope
+    used_ext_normal = False
+    if args.external_normal and Path(args.external_normal).is_file():
+        ext_im = Image.open(args.external_normal).convert("RGB").resize((args.atlas, args.atlas), Image.Resampling.BILINEAR)
+        ext_n = np.asarray(ext_im, dtype=np.float32) / 255.0 * 2.0 - 1.0
+        ext_n /= np.maximum(np.linalg.norm(ext_n, axis=-1, keepdims=True), 1e-6)
+        # Whiteout tangent-space blend: preserves Cycles baked bevel/subsurf shading + Sobel paint micro-relief
+        blended = np.stack([
+            ext_n[..., 0] + n_vec[..., 0],
+            ext_n[..., 1] + n_vec[..., 1],
+            ext_n[..., 2] * n_vec[..., 2],
+        ], axis=-1)
+        blended /= np.maximum(np.linalg.norm(blended, axis=-1, keepdims=True), 1e-6)
+        n_vec = blended
+        used_ext_normal = True
     Image.fromarray(np.clip((n_vec * 0.5 + 0.5) * 255.0, 0, 255).astype(np.uint8)).save(out_dir / "normal.png")
 
     # Geometric hemisphere/cavity AO (sky openness from world normal + height-based plinth/eave darkening + SDF recesses)
     sky_ao = np.clip(0.68 + 0.28 * nrm_map[..., 1], 0.45, 1.0)
     sdf_ao = np.clip(1.0 + np.minimum(sdf_norm, 0.0) * 1.1, 0.45, 1.0)
     ao = np.clip(sky_ao * sdf_ao * (0.88 + 0.24 * height_f), 0.35, 1.0)
+    used_ext_ao = False
+    if args.external_ao and Path(args.external_ao).is_file():
+        ext_ao_im = Image.open(args.external_ao).convert("L").resize((args.atlas, args.atlas), Image.Resampling.BILINEAR)
+        ext_ao = np.asarray(ext_ao_im, dtype=np.float32) / 255.0
+        ao = np.clip(ext_ao * sdf_ao, 0.20, 1.0)
+        used_ext_ao = True
     rough = np.full((args.atlas, args.atlas), 0.80, dtype=np.float32)
     metal = np.zeros((args.atlas, args.atlas), dtype=np.float32)
     for sid, (prof, matched) in enumerate(slot_profiles):
@@ -1570,6 +1642,8 @@ def main():
         "baker": "v2.5-worldtrace-field-landmark-bison" if not args.no_field_fusion else "v2-mrf-poisson-delight-seen",
         "atlas": args.atlas,
         "uvMode": uv_mode_used,
+        "externalAo": used_ext_ao,
+        "externalNormal": used_ext_normal,
         "poissonSolver": args.poisson_solver,
         "pxPerM": round(px_per_m, 1),
         "seenTriPct": round(float(seen_tris.mean() * 100.0), 1) if len(seen_tris) else 0.0,

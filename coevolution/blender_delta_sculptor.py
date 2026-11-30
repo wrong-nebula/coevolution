@@ -67,10 +67,11 @@ Shape parameters:
 - arched_wall: width, height, thickness, arch_span, arch_spring, arch_rise (center Z = bottom of wall)
 - sori_roof: width, depth, rise, top_width, top_depth, sag, corner_lift, thickness, kawara_ribs=true, tile_material
 - fender_arch: radius, width, thickness, arc_deg
+- gn_preset: preset="roof_tiles|ashlar_courses|louver_slats|dentil_cornice|standing_seam|rivet_strip", width/length, depth/height, pitch/count (replaces 15-40 micro parts with 1 compact entry!)
 
 Strict craft rules:
 1. ZERO floating parts: every added/moved part must physically embed >=0.02m into its supporting part or ground Z=0.
-2. Exploit `mirror` ("x","y","xy") and `radial_array` so 12-24 repeated mullions, brackets, balusters, bolts, or ribs cost ONE single JSON entry!
+2. Exploit `mirror` ("x","y","xy"), `radial_array`, and `gn_preset` so 12-40 repeated mullions, tiles, louvers, dentils, rivets, or balusters cost ONE single JSON entry!
 3. Keep each delta focused and crisp (3 to 8 high-impact part upserts or boolean carves per generation). Emit compact JSON with minimal whitespace.
 4. Never delete primary structural massing unless replacing it in the same patch with a higher-craft version."""
 
@@ -90,6 +91,18 @@ class DeltaGenerationResult:
     glb_path: str = ""
 
 
+def _strip_cache_control(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    cleaned = []
+    for m in messages:
+        c = m.get("content")
+        if isinstance(c, list):
+            parts = [{k: v for k, v in p.items() if k != "cache_control"} if isinstance(p, dict) else p for p in c]
+            cleaned.append({**m, "content": parts})
+        else:
+            cleaned.append(dict(m))
+    return cleaned
+
+
 def _call_openrouter_json(
     *,
     api_key: str,
@@ -101,9 +114,10 @@ def _call_openrouter_json(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     last_err: Exception | None = None
     for attempt in range(2):
+        use_msgs = messages if attempt == 0 else _strip_cache_control(messages)
         payload: dict[str, Any] = {
             "model": model,
-            "messages": messages,
+            "messages": use_msgs,
             "temperature": 0.2,
             "max_tokens": int(max_tokens),
             "reasoning": {"effort": effort},
@@ -217,6 +231,8 @@ class BlenderDeltaSculptor:
         is_milestone: bool = False,
         effort: str = "low",
         max_repair_turns: int = 1,
+        use_prompt_cache: bool = True,
+        strict_clipping: bool = False,
     ) -> DeltaGenerationResult:
         api_key = self._api_key or load_openrouter_key()
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -226,13 +242,45 @@ class BlenderDeltaSculptor:
         digest = self.backend.get_state_digest()
         img_max_side = 1024 if is_milestone else 768
 
-        sys_msg: dict[str, Any] = {
-            "role": "system",
-            "content": BLENDER_DELTA_SYSTEM_PROMPT,
-        }
-        user_msg: dict[str, Any] = {
-            "role": "user",
-            "content": [
+        if use_prompt_cache:
+            sys_msg: dict[str, Any] = {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": BLENDER_DELTA_SYSTEM_PROMPT,
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+            }
+            # Place the static subject & unchanging FLUX 3 Klein target image FIRST with cache_control
+            # so turns 2..N reuse cached prompt & vision tokens across generations!
+            user_content: list[dict[str, Any]] = [
+                {
+                    "type": "text",
+                    "text": f"Subject: {prompt}\nImage 1 = Static Target FLUX 3 Klein concept 2x2:",
+                },
+                {
+                    "type": "image_url",
+                    "image_url": {"url": encode_image_data_url(target_sheet_png, max_side=img_max_side)},
+                    "cache_control": {"type": "ephemeral"},
+                },
+                {
+                    "type": "text",
+                    "text": (
+                        f"Generation {generation} focus: {stage_goal}\n\n"
+                        f"{digest['digest']}\n\n"
+                        f"Image 2 = Current Blender 2x2 render. Emit a tight, high-craft JSON delta patch for Generation {generation}."
+                    ),
+                },
+                {
+                    "type": "image_url",
+                    "image_url": {"url": encode_image_data_url(current_sheet_png, max_side=img_max_side)},
+                },
+            ]
+        else:
+            sys_msg = {"role": "system", "content": BLENDER_DELTA_SYSTEM_PROMPT}
+            user_content = [
                 {
                     "type": "text",
                     "text": (
@@ -245,8 +293,8 @@ class BlenderDeltaSculptor:
                 },
                 {"type": "image_url", "image_url": {"url": encode_image_data_url(current_sheet_png, max_side=img_max_side)}},
                 {"type": "image_url", "image_url": {"url": encode_image_data_url(target_sheet_png, max_side=img_max_side)}},
-            ],
-        }
+            ]
+        user_msg: dict[str, Any] = {"role": "user", "content": user_content}
 
         raw_patch, raw_usage = _call_openrouter_json(
             api_key=api_key,
@@ -264,9 +312,9 @@ class BlenderDeltaSculptor:
             booleans=patch["booleans"],
             materials=patch["materials"],
         )
-        audit = self.backend.audit_scene()
+        audit = self.backend.audit_scene(check_clipping=True, strict_clipping=strict_clipping)
 
-        # Zero-vision-token text-only repair loop if the <50ms in-Blender geo-gate catches floating/non-manifold defects
+        # Zero-vision-token text-only repair loop if the <50ms in-Blender geo-gate catches defects
         repair_turns = 0
         rolled_back = False
         while not audit.get("passed", False) and repair_turns < max_repair_turns:
@@ -277,7 +325,8 @@ class BlenderDeltaSculptor:
                     f"IN-BLENDER GEO-GATE FAILED ({audit.get('audit_ms')}ms) — NO IMAGES NEEDED.\n"
                     f"floating_islands: {json.dumps(audit.get('floating_islands', []))}\n"
                     f"non_manifold_objects: {json.dumps(audit.get('non_manifold_objects', []))}\n"
-                    f"Emit a tiny JSON delta patch (delete or reposition/embed those specific part IDs >=0.04m into supporting geometry) so geo-gate passes."
+                    f"severe_clips: {json.dumps(audit.get('severe_clips', []))}\n"
+                    f"Emit a tiny JSON delta patch (reposition, resize, or delete those specific part IDs) so geo-gate passes."
                 ),
             }
             rep_raw, rep_usage = _call_openrouter_json(
@@ -297,7 +346,7 @@ class BlenderDeltaSculptor:
                 booleans=rep_patch["booleans"],
                 materials=rep_patch["materials"],
             )
-            audit = self.backend.audit_scene()
+            audit = self.backend.audit_scene(check_clipping=True, strict_clipping=strict_clipping)
 
         if not audit.get("passed", False):
             # Clean transactional rollback so broken geometry never pollutes the lineage
