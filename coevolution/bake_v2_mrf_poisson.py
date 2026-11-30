@@ -835,15 +835,6 @@ def fuse_worldtrace_field_landmark(
     """
     H, W = painted_mask.shape
     seam_before = _measure_seam_step(landmark_albedo, assigned_lbl, painted_mask)
-    landmark_stitched = screened_poisson_stitch(
-        landmark_albedo,
-        assigned_lbl,
-        painted_mask,
-        mrf_rgb,
-        iters=36,
-        solver=poisson_solver,
-        alpha=poisson_alpha,
-    )
 
     # 1. Compute canonical per-slot global median RGB across all admitted view samples
     n_slots = max(1, len(slot_names))
@@ -887,7 +878,7 @@ def fuse_worldtrace_field_landmark(
         view_cnt[ay, ax] += 1
 
     has_multi = painted_mask & (view_cnt >= 2) & (field_den > 1e-6)
-    field_albedo = landmark_stitched.copy()
+    field_albedo = landmark_albedo.copy()
     view_std = np.zeros((H, W), dtype=np.float32)
     if has_multi.any():
         mu = field_num[has_multi] / field_den[has_multi, None]
@@ -896,8 +887,8 @@ def fuse_worldtrace_field_landmark(
         field_albedo[has_multi] = np.clip(mu, 0.0, 1.0)
         view_std[has_multi] = np.sqrt(np.sum(var, axis=-1))
 
-    # 3. Compute per-texel Salience Gate α_landmark ∈ [0, 1]
-    lum = (0.299 * landmark_stitched[..., 0] + 0.587 * landmark_stitched[..., 1] + 0.114 * landmark_stitched[..., 2]).astype(np.float32)
+    # 3. Compute per-texel Salience Gate α_landmark ∈ [0, 1] on pre-stitch Landmark RGB
+    lum = (0.299 * landmark_albedo[..., 0] + 0.587 * landmark_albedo[..., 1] + 0.114 * landmark_albedo[..., 2]).astype(np.float32)
     photo_gx = np.zeros((H, W), dtype=np.float32)
     photo_gy = np.zeros((H, W), dtype=np.float32)
     photo_gx[:, 1:-1] = np.abs(lum[:, 2:] - lum[:, :-2]) * 0.5
@@ -921,13 +912,36 @@ def fuse_worldtrace_field_landmark(
     salience = 2.4 * photo_grad + 0.85 * nrm_crease + 3.2 * view_std + slot_prior
     t = np.clip((salience - 0.14) / (0.42 - 0.14), 0.0, 1.0)
     alpha_lm = t * t * (3.0 - 2.0 * t)
-    # Single-view texels (or unpainted) stay 100% Landmark verbatim
-    alpha_lm = np.where(has_multi, alpha_lm, 1.0).astype(np.float32)
+    # Smoothly feather the Field blend weight along `has_multi` edges (3x3 box pass) so
+    # multi-view -> single-view transitions inside a chart never introduce a 1-texel cliff.
+    field_w = np.where(has_multi, 1.0 - alpha_lm, 0.0).astype(np.float32)
+    if has_multi.any():
+        pad_fw = np.pad(field_w, 1, mode="edge")
+        fw_blur = (
+            pad_fw[:-2, :-2] + pad_fw[:-2, 1:-1] + pad_fw[:-2, 2:]
+            + pad_fw[1:-1, :-2] + pad_fw[1:-1, 1:-1] + pad_fw[1:-1, 2:]
+            + pad_fw[2:, :-2] + pad_fw[2:, 1:-1] + pad_fw[2:, 2:]
+        ) / 9.0
+        field_w = np.where(has_multi, np.minimum(field_w, fw_blur), 0.0).astype(np.float32)
+    alpha_lm = (1.0 - field_w).astype(np.float32)
 
-    albedo_fused = np.where(
+    albedo_pre_stitch = np.where(
         painted_mask[..., None],
-        alpha_lm[..., None] * landmark_stitched + (1.0 - alpha_lm[..., None]) * field_albedo,
-        landmark_stitched,
+        alpha_lm[..., None] * landmark_albedo + field_w[..., None] * field_albedo,
+        landmark_albedo,
+    )
+
+    # 4. Run Screened-Poisson seam stitch AFTER Field+Landmark fusion so every MRF label boundary
+    # (including Landmark <-> Field transitions) receives exact linear-light gradient continuity
+    # in a single solve with zero post-stitch tone-step regression.
+    albedo_fused = screened_poisson_stitch(
+        albedo_pre_stitch,
+        assigned_lbl,
+        painted_mask,
+        mrf_rgb,
+        iters=36,
+        solver=poisson_solver,
+        alpha=poisson_alpha,
     )
 
     seam_after = _measure_seam_step(albedo_fused, assigned_lbl, painted_mask)

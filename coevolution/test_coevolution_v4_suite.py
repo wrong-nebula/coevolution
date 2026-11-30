@@ -838,3 +838,108 @@ def test_instancerecon_min_solid_hits_filters_single_view_noise():
     assert int(f2.overhang_mask_by_color[0].sum()) <= int(f1.overhang_mask_by_color[0].sum())
     assert int(f2.overhang_mask_by_color[0].sum()) == 0
 
+
+def test_decompose_mesh_coacd_welds_unwelded_multi_solid_glb():
+    """Unwelded multi-box GLB shells (split per-face vertices) must weld & split cleanly without slab inflation."""
+    from mujoco_support_audit import audit_scene_stability, decompose_mesh_coacd
+
+    floor = trimesh.creation.box(extents=[10.0, 10.0, 0.2])
+    floor.apply_translation([0.0, 0.0, -0.1])  # top face at exact z = 0.0
+    w_n = trimesh.creation.box(extents=[10.0, 0.6, 4.0]); w_n.apply_translation([0.0, 4.7, 2.0])
+    w_s = trimesh.creation.box(extents=[10.0, 0.6, 4.0]); w_s.apply_translation([0.0, -4.7, 2.0])
+    w_e = trimesh.creation.box(extents=[0.6, 8.8, 4.0]); w_e.apply_translation([4.7, 0.0, 2.0])
+    w_w = trimesh.creation.box(extents=[0.6, 8.8, 4.0]); w_w.apply_translation([-4.7, 0.0, 2.0])
+    combined = trimesh.util.concatenate([floor, w_n, w_s, w_e, w_w])
+
+    # Deliberately unweld every triangle vertex (matching glTF per-corner UV/normal exports)
+    unwelded_v = combined.vertices[combined.faces.reshape(-1)].astype(np.float64)
+    unwelded_f = np.arange(len(unwelded_v), dtype=np.int32).reshape(-1, 3)
+    raw_shell = trimesh.Trimesh(vertices=unwelded_v, faces=unwelded_f, process=False)
+    assert not raw_shell.is_watertight
+
+    hulls = decompose_mesh_coacd(unwelded_v, unwelded_f)
+    assert len(hulls) == 5
+    floor_hulls = [hv for hv, _ in hulls if hv[:, 0].min() <= 0.0 <= hv[:, 0].max() and hv[:, 1].min() <= 0.0 <= hv[:, 1].max()]
+    assert len(floor_hulls) == 1
+    assert abs(float(floor_hulls[0][:, 2].max()) - 0.0) < 1e-3
+
+    seated = trimesh.creation.box(extents=[0.8, 0.8, 0.8]); seated.apply_translation([0.0, 0.0, 0.405])
+    floating = trimesh.creation.box(extents=[0.6, 0.6, 0.6]); floating.apply_translation([1.8, 1.2, 2.0])
+    res = audit_scene_stability(
+        shell_meshes={"courtyard": raw_shell},
+        part_meshes={"seated_crate": seated, "floating_crate": floating},
+        part_metadata={"seated_crate": {"role": "free"}, "floating_crate": {"role": "free"}},
+        use_coacd=True,
+    )
+    by_name = {p["name"]: p for p in res["part_reports"]}
+    assert by_name["seated_crate"]["passed"] is True
+    assert by_name["seated_crate"]["disp_mm"] < 15.0
+    assert by_name["floating_crate"]["passed"] is False
+    assert by_name["floating_crate"]["disp_mm"] > 500.0
+
+
+def test_worldtrace_field_landmark_post_fusion_poisson_eliminates_seam_regression():
+    """Post-fusion Screened-Poisson must cut seam jumps across Field<->Landmark MRF boundaries while keeping sharpness."""
+    from bake_v2_mrf_poisson import fuse_worldtrace_field_landmark
+
+    H = W = 64
+    painted_mask = np.zeros((H, W), dtype=bool)
+    painted_mask[4:60, 4:60] = True
+    assigned_lbl = np.full((H, W), -1, dtype=np.int32)
+    assigned_lbl[4:60, 4:32] = 0
+    assigned_lbl[4:60, 32:60] = 1
+
+    # View 0 (left) is brighter limestone with crisp high-frequency vertical mullions; View 1 (right) is darker
+    yy, xx = np.mgrid[0:H, 0:W]
+    mullion = (((xx % 6) == 0) & (xx < 26)).astype(np.float32) * 0.25
+    v0_rgb = np.stack([
+        np.full((H, W), 0.72, dtype=np.float32) - mullion,
+        np.full((H, W), 0.68, dtype=np.float32) - mullion,
+        np.full((H, W), 0.62, dtype=np.float32) - mullion,
+    ], axis=-1)
+    v1_rgb = np.stack([
+        np.full((H, W), 0.48, dtype=np.float32),
+        np.full((H, W), 0.45, dtype=np.float32),
+        np.full((H, W), 0.42, dtype=np.float32),
+    ], axis=-1)
+
+    landmark_albedo = np.where((assigned_lbl == 0)[..., None], v0_rgb, np.where((assigned_lbl == 1)[..., None], v1_rgb, 0.0)).astype(np.float32)
+
+    ys, xs = np.where(painted_mask)
+    tslots = np.zeros(len(ys), dtype=np.int32)
+    # Overlap region covers right half (xs >= 32) so MRF seam at x=31|32 is Landmark (1 view) <-> Field (2 views)!
+    idx_v0 = np.where(xs < 56)[0]
+    idx_v1 = np.where(xs >= 32)[0]
+    per_view_samples = [
+        (idx_v0, v0_rgb[ys[idx_v0], xs[idx_v0]], np.ones(len(idx_v0), dtype=np.float32)),
+        (idx_v1, v1_rgb[ys[idx_v1], xs[idx_v1]], np.ones(len(idx_v1), dtype=np.float32)),
+    ]
+    nrm_map = np.zeros((H, W, 3), dtype=np.float32)
+    nrm_map[..., 2] = 1.0
+    slot_map = np.zeros((H, W), dtype=np.int32)
+    mrf_rgb = np.zeros((2, H, W, 3), dtype=np.float32)
+
+    fused, alpha_lm, stats = fuse_worldtrace_field_landmark(
+        landmark_albedo,
+        assigned_lbl,
+        painted_mask,
+        per_view_samples,
+        [True, True],
+        ys,
+        xs,
+        tslots,
+        nrm_map,
+        slot_map,
+        ["limestone"],
+        mrf_rgb,
+        poisson_solver="sparse",
+        poisson_alpha=0.06,
+    )
+    assert fused.shape == (H, W, 3)
+    assert alpha_lm.shape == (H, W)
+    assert stats["seamStepBefore"] > 0.25
+    assert stats["seamStepAfter"] < stats["seamStepBefore"] * 0.45
+    assert stats["landmarkSharpnessRetention"] >= 0.90
+    assert stats["fieldTexelPct"] > 5.0
+
+
