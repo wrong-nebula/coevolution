@@ -66,7 +66,24 @@ To embed InstanceRecon N=4 coloring + TSDF carving inside another Python project
 - `refine_shifted_seam_tsdf`
 - `run_instancerecon_visual_hull`
 
-### D. Guarded Paid Generational Sculpting Loop
+### D. Stage 3 Blender 5.x → Marso 4K PBR Handoff & `$0` Guard Verification
+Given a watertight Stage 2 `.blend` asset (with optional `Glass` collection):
+```bash
+# 1. $0 local preflight (interior culling + xatlas_dual_vis + 2K semantic & PBR mask bake)
+python3 coevolution/cli.py marso-handoff \
+  --blend <stage2.blend> --out-dir <out_dir>/stage3_4k \
+  --prompt "<craft material prompt>" --dry-run
+
+# 2. Full live Marso 4K PBR retexture + semantic albedo & PBR drift guards + marso_qa_report.json
+python3 coevolution/cli.py marso-handoff \
+  --blend <stage2.blend> --out-dir <out_dir>/stage3_4k \
+  --prompt "<craft material prompt>"
+
+# 3. Re-tune/re-apply drift guards on saved marso_*_raw.png at $0 API cost
+python3 coevolution/cli.py reapply-guard --out-dir <out_dir>/stage3_4k
+```
+
+### E. Guarded Paid Generational Sculpting Loop
 Only run paid multi-view painting or LLM mesh sculpting when the user explicitly requests paid API generation and provides `FAL_KEY` / `OPENROUTER_API_KEY`:
 ```bash
 node coevolution/run_coevolution_v3.mjs --allow-paid-paint

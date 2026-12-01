@@ -323,6 +323,125 @@ def apply_semantic_pbr_guard(
     return out_m, out_r, stats
 
 
+def evaluate_marso_material_drift(
+    sem_srgb: np.ndarray,
+    raw_srgb: np.ndarray,
+    guarded_srgb: np.ndarray,
+    *,
+    sem_metal: np.ndarray | None = None,
+    raw_metal: np.ndarray | None = None,
+    guarded_metal: np.ndarray | None = None,
+    sem_rough: np.ndarray | None = None,
+    raw_rough: np.ndarray | None = None,
+    guarded_rough: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Deterministic post-Marso material-drift QA verifier (pure NumPy, `$0`).
+
+    Compares raw Marso 4K textures vs guarded textures against Stage-2 semantic atlases
+    across valid UV texels and emits an automated pass/warn QA certificate (`marso_qa_report.json`).
+    """
+    def _nn_resize(arr: np.ndarray, th: int, tw: int) -> np.ndarray:
+        sh, sw = arr.shape[:2]
+        if sh == th and sw == tw:
+            return arr
+        yi = np.clip((np.arange(th) * sh) // th, 0, sh - 1)
+        xi = np.clip((np.arange(tw) * sw) // tw, 0, sw - 1)
+        return arr[np.ix_(yi, xi)]
+
+    raw = np.clip(np.asarray(raw_srgb, dtype=np.float32), 0.0, 1.0)
+    grd = np.clip(np.asarray(guarded_srgb, dtype=np.float32), 0.0, 1.0)
+    th, tw = raw.shape[:2]
+    sem = _nn_resize(np.clip(np.asarray(sem_srgb, dtype=np.float32), 0.0, 1.0), th, tw)
+
+    sem_lum = 0.299 * sem[..., 0] + 0.587 * sem[..., 1] + 0.114 * sem[..., 2]
+    sem_chr = sem.max(axis=-1) - sem.min(axis=-1)
+    valid = sem_lum > 0.015
+    n_valid = max(1, int(valid.sum()))
+    radius = max(4, int(round(tw / 128.0)))
+
+    def _albedo_metrics(img: np.ndarray) -> dict[str, float]:
+        lum = 0.299 * img[..., 0] + 0.587 * img[..., 1] + 0.114 * img[..., 2]
+        chr_ = img.max(axis=-1) - img.min(axis=-1)
+        lum_lf = _box_mean_2d(lum, radius=radius)
+        chr_lf = _box_mean_2d(chr_, radius=radius)
+        is_neu = valid & (sem_chr <= 0.06)
+        is_col = valid & (sem_chr >= 0.08) & (sem_lum >= 0.14) & (sem_lum <= 0.85)
+        chroma_bleed = is_neu & ((chr_ - sem_chr) > 0.10)
+        color_drift = is_col & (np.abs(sem_lum - lum_lf) > 0.16) & ((sem_chr - chr_lf) > 0.07)
+        bright_darken = (sem_lum > 0.72) & (lum_lf < sem_lum)
+        b_thr = np.where(bright_darken, 0.42, 0.28)
+        neu_blotch = is_neu & (np.abs(lum_lf - sem_lum) > b_thr)
+        return {
+            "lum_mae": round(float(np.abs(lum[valid] - sem_lum[valid]).mean()), 4),
+            "chroma_bleed_pct": round(100.0 * float(chroma_bleed.sum()) / n_valid, 2),
+            "color_drift_pct": round(100.0 * float(color_drift.sum()) / n_valid, 2),
+            "neutral_blotch_pct": round(100.0 * float(neu_blotch.sum()) / n_valid, 2),
+        }
+
+    alb_raw = _albedo_metrics(raw)
+    alb_grd = _albedo_metrics(grd)
+    warnings: list[str] = []
+    if alb_grd["chroma_bleed_pct"] > 3.5:
+        warnings.append(f"residual neutral chroma bleed ({alb_grd['chroma_bleed_pct']}%)")
+    if alb_grd["color_drift_pct"] > 5.0:
+        warnings.append(f"residual colored material drift ({alb_grd['color_drift_pct']}%)")
+    if alb_grd["neutral_blotch_pct"] > 6.0:
+        warnings.append(f"residual neutral luminance blotch ({alb_grd['neutral_blotch_pct']}%)")
+
+    pbr_report: dict[str, Any] = {}
+    if sem_metal is not None and raw_metal is not None and guarded_metal is not None:
+        sm = _nn_resize(np.asarray(sem_metal, dtype=np.float32), th, tw)
+        rm = _nn_resize(np.asarray(raw_metal, dtype=np.float32), th, tw)
+        gm = _nn_resize(np.asarray(guarded_metal, dtype=np.float32), th, tw)
+        is_diel = valid & (sm <= 0.12)
+        is_met = valid & (sm >= 0.72)
+        raw_mb = round(100.0 * float((is_diel & ((rm - sm) > 0.28)).sum()) / n_valid, 2)
+        grd_mb = round(100.0 * float((is_diel & ((gm - sm) > 0.28)).sum()) / n_valid, 2)
+        raw_mc = round(100.0 * float((is_met & ((sm - _box_mean_2d(rm, radius)) > 0.35)).sum()) / n_valid, 2)
+        grd_mc = round(100.0 * float((is_met & ((sm - _box_mean_2d(gm, radius)) > 0.35)).sum()) / n_valid, 2)
+        pbr_report["metallic"] = {
+            "raw_bleed_pct": raw_mb,
+            "guarded_bleed_pct": grd_mb,
+            "raw_collapse_pct": raw_mc,
+            "guarded_collapse_pct": grd_mc,
+        }
+        if grd_mb > 3.5:
+            warnings.append(f"residual dielectric-to-metal bleed ({grd_mb}%)")
+        if grd_mc > 5.0:
+            warnings.append(f"residual metal-to-dielectric collapse ({grd_mc}%)")
+
+    if sem_rough is not None and raw_rough is not None and guarded_rough is not None:
+        sr = _nn_resize(np.asarray(sem_rough, dtype=np.float32), th, tw)
+        rr = _nn_resize(np.asarray(raw_rough, dtype=np.float32), th, tw)
+        gr = _nn_resize(np.asarray(guarded_rough, dtype=np.float32), th, tw)
+        is_matte = valid & (sr >= 0.72)
+        if sem_metal is not None:
+            is_matte = is_matte & (_nn_resize(np.asarray(sem_metal, dtype=np.float32), th, tw) <= 0.12)
+        is_gloss = valid & (sr <= 0.24)
+        raw_mg = round(100.0 * float((is_matte & ((sr - _box_mean_2d(rr, radius)) > 0.28)).sum()) / n_valid, 2)
+        grd_mg = round(100.0 * float((is_matte & ((sr - _box_mean_2d(gr, radius)) > 0.28)).sum()) / n_valid, 2)
+        raw_gc = round(100.0 * float((is_gloss & ((_box_mean_2d(rr, radius) - sr) > 0.36)).sum()) / n_valid, 2)
+        grd_gc = round(100.0 * float((is_gloss & ((_box_mean_2d(gr, radius) - sr) > 0.36)).sum()) / n_valid, 2)
+        pbr_report["roughness"] = {
+            "raw_matte_gloss_pct": raw_mg,
+            "guarded_matte_gloss_pct": grd_mg,
+            "raw_gloss_chalk_pct": raw_gc,
+            "guarded_gloss_chalk_pct": grd_gc,
+        }
+        if grd_mg > 6.0:
+            warnings.append(f"residual matte-to-gloss drift ({grd_mg}%)")
+        if grd_gc > 5.0:
+            warnings.append(f"residual gloss-to-chalk drift ({grd_gc}%)")
+
+    return {
+        "passed": len(warnings) == 0,
+        "warnings": warnings,
+        "valid_uv_pct": round(100.0 * float(valid.mean()), 2),
+        "albedo": {"raw": alb_raw, "guarded": alb_grd},
+        "pbr": pbr_report,
+    }
+
+
 @dataclass
 class HandoffReadiness:
     ready: bool
@@ -439,7 +558,7 @@ if coevo_dir and str(coevo_dir) not in sys.path:
     sys.path.insert(0, str(coevo_dir))
 
 from blender_worker import check_mesh_validity
-from marso_handoff import apply_semantic_albedo_guard, apply_semantic_pbr_guard
+from marso_handoff import apply_semantic_albedo_guard, apply_semantic_pbr_guard, evaluate_marso_material_drift
 
 try:
     import xatlas as _xatlas
@@ -1918,10 +2037,51 @@ def main():
 
         if specular_mask_alpha and wire_specular_mask:
             report["specular_mask_wired"] = _wire_specular_mask_shader(mat0, spec_mask_path)
+
+    # Automated post-guard QA certificate (`marso_qa_report.json`)
+    qa_report = None
+    try:
+        raw_alb_p = out_dir / "marso_albedo_raw.png"
+        grd_alb_p = out_dir / "marso_albedo.png"
+        if bake_path.exists() and raw_alb_p.exists() and grd_alb_p.exists():
+            def _load_rgba_np(fp: Path, non_color: bool = False):
+                im = bpy.data.images.load(str(fp), check_existing=False)
+                if non_color:
+                    try:
+                        im.colorspace_settings.name = "Non-Color"
+                        im.alpha_mode = "NONE"
+                    except Exception:
+                        pass
+                w, h = im.size[0], im.size[1]
+                buf = np.empty(w * h * 4, dtype=np.float32)
+                im.pixels.foreach_get(buf)
+                bpy.data.images.remove(im)
+                return buf.reshape((h, w, 4))
+
+            sem_a = _load_rgba_np(bake_path)[..., :3]
+            raw_a = _load_rgba_np(raw_alb_p)[..., :3]
+            grd_a = _load_rgba_np(grd_alb_p)[..., :3]
+            kw_qa = {}
+            if spec_mask_path.exists():
+                sp_a = _load_rgba_np(spec_mask_path, non_color=True)
+                if (out_dir / "marso_metallic_raw.png").exists() and (out_dir / "marso_metallic.png").exists():
+                    kw_qa["sem_metal"] = sp_a[..., 0]
+                    kw_qa["raw_metal"] = _load_rgba_np(out_dir / "marso_metallic_raw.png", non_color=True)[..., 0]
+                    kw_qa["guarded_metal"] = _load_rgba_np(out_dir / "marso_metallic.png", non_color=True)[..., 0]
+                if (out_dir / "marso_roughness_raw.png").exists() and (out_dir / "marso_roughness.png").exists():
+                    kw_qa["sem_rough"] = sp_a[..., 1]
+                    kw_qa["raw_rough"] = _load_rgba_np(out_dir / "marso_roughness_raw.png", non_color=True)[..., 0]
+                    kw_qa["guarded_rough"] = _load_rgba_np(out_dir / "marso_roughness.png", non_color=True)[..., 0]
+            qa_report = evaluate_marso_material_drift(sem_a, raw_a, grd_a, **kw_qa)
+            (out_dir / "marso_qa_report.json").write_text(json.dumps(qa_report, indent=2))
+    except Exception as exc:
+        qa_report = {"error": str(exc)}
+
     report["semantic_albedo_guard"] = semantic_albedo_guard
     report["semantic_albedo_guard_stats"] = albedo_guard_stats
     report["semantic_pbr_guard"] = semantic_pbr_guard
     report["semantic_pbr_guard_stats"] = pbr_guard_stats
+    report["post_guard_qa_report"] = qa_report
 
     # Restore Glass collection with crisp reflective glazing
     glass_col.hide_viewport = False
@@ -2078,3 +2238,289 @@ def handoff_blend_to_marso(
     if not res_json.exists():
         raise RuntimeError(f"Marso handoff did not write report JSON at {res_json}")
     return json.loads(res_json.read_text())
+
+
+_BLENDER_REAPPLY_SCRIPT = r'''
+import json
+import sys
+from pathlib import Path
+
+import bpy
+import numpy as np
+from mathutils import Vector
+
+cfg = json.loads(Path(sys.argv[sys.argv.index("--") + 1]).read_text())
+coevo_dir = cfg.get("coevolution_dir")
+if coevo_dir and str(coevo_dir) not in sys.path:
+    sys.path.insert(0, str(coevo_dir))
+
+from marso_handoff import apply_semantic_albedo_guard, apply_semantic_pbr_guard, evaluate_marso_material_drift
+
+out_dir = Path(cfg["out_dir"]).resolve()
+blend_p = out_dir / "hybrid_final_marso.blend"
+bpy.ops.wm.open_mainfile(filepath=str(blend_p))
+
+def _load_rgba(fp: Path, non_color: bool = False):
+    im = bpy.data.images.load(str(fp), check_existing=False)
+    if non_color:
+        try:
+            im.colorspace_settings.name = "Non-Color"
+            im.alpha_mode = "NONE"
+        except Exception:
+            pass
+    w, h = im.size[0], im.size[1]
+    buf = np.empty(w * h * 4, dtype=np.float32)
+    im.pixels.foreach_get(buf)
+    bpy.data.images.remove(im)
+    return buf.reshape((h, w, 4))
+
+def _save_rgba(arr: np.ndarray, fp: Path, non_color: bool = False):
+    h, w = arr.shape[:2]
+    im = bpy.data.images.new("__reapply_tmp", width=w, height=h, alpha=False)
+    if non_color:
+        try:
+            im.colorspace_settings.name = "Non-Color"
+        except Exception:
+            pass
+    im.pixels.foreach_set(np.clip(arr, 0.0, 1.0).astype(np.float32).ravel())
+    im.filepath_raw = str(fp)
+    im.file_format = "PNG"
+    im.save()
+    bpy.data.images.remove(im)
+
+def _swap_packed(mat, keyword: str, fp: Path, new_name: str, default_cs: str):
+    if mat is None or not mat.use_nodes:
+        return False
+    for n in mat.node_tree.nodes:
+        if n.type == "TEX_IMAGE" and n.image is not None and keyword in (n.image.filepath + n.image.name).lower():
+            old_cs = n.image.colorspace_settings.name if hasattr(n.image, "colorspace_settings") else default_cs
+            fresh = bpy.data.images.load(str(fp), check_existing=False)
+            fresh.name = new_name
+            try:
+                fresh.colorspace_settings.name = old_cs
+            except Exception:
+                pass
+            fresh.pack()
+            n.image = fresh
+            return True
+    return False
+
+working = bpy.data.objects.get("CoEvo_Working")
+mat0 = working.data.materials[0] if (working and working.data.materials) else None
+sem_p = out_dir / "coevo_basecolor_atlas.png"
+raw_alb_p = out_dir / "marso_albedo_raw.png"
+alb_dst = out_dir / "marso_albedo.png"
+spec_p = out_dir / "coevo_specular_mask.png"
+
+sem_rgb = _load_rgba(sem_p)[..., :3]
+raw_alb_rgba = _load_rgba(raw_alb_p)
+alb_kwargs = dict(cfg.get("albedo_kwargs", {}))
+grd_rgb, alb_stats = apply_semantic_albedo_guard(sem_rgb, raw_alb_rgba[..., :3], **alb_kwargs)
+out_alb_rgba = raw_alb_rgba.copy()
+out_alb_rgba[..., :3] = grd_rgb
+_save_rgba(out_alb_rgba, alb_dst, non_color=False)
+_swap_packed(mat0, "albedo", alb_dst, "marso_albedo_guarded", "sRGB")
+
+pbr_stats = None
+qa_kw = {}
+if spec_p.exists():
+    sp = _load_rgba(spec_p, non_color=True)
+    sem_m, sem_r = sp[..., 0], sp[..., 1]
+    valid_uv = (0.299 * sem_rgb[..., 0] + 0.587 * sem_rgb[..., 1] + 0.114 * sem_rgb[..., 2]) > 0.015
+    raw_m_p = out_dir / "marso_metallic_raw.png"
+    raw_r_p = out_dir / "marso_roughness_raw.png"
+    raw_m_rgba = _load_rgba(raw_m_p, non_color=True) if raw_m_p.exists() else None
+    raw_r_rgba = _load_rgba(raw_r_p, non_color=True) if raw_r_p.exists() else None
+    if raw_m_rgba is not None or raw_r_rgba is not None:
+        gm, gr, pbr_stats = apply_semantic_pbr_guard(
+            sem_m,
+            sem_r,
+            raw_m_rgba[..., 0] if raw_m_rgba is not None else None,
+            raw_r_rgba[..., 0] if raw_r_rgba is not None else None,
+            valid_mask=valid_uv,
+            **dict(cfg.get("pbr_kwargs", {})),
+        )
+        if gm is not None and raw_m_rgba is not None:
+            om = raw_m_rgba.copy()
+            om[..., 0] = om[..., 1] = om[..., 2] = gm
+            _save_rgba(om, out_dir / "marso_metallic.png", non_color=True)
+            _swap_packed(mat0, "metallic", out_dir / "marso_metallic.png", "marso_metallic_guarded", "Non-Color")
+            qa_kw.update({"sem_metal": sem_m, "raw_metal": raw_m_rgba[..., 0], "guarded_metal": gm})
+        if gr is not None and raw_r_rgba is not None:
+            orr = raw_r_rgba.copy()
+            orr[..., 0] = orr[..., 1] = orr[..., 2] = gr
+            _save_rgba(orr, out_dir / "marso_roughness.png", non_color=True)
+            _swap_packed(mat0, "roughness", out_dir / "marso_roughness.png", "marso_roughness_guarded", "Non-Color")
+            qa_kw.update({"sem_rough": sem_r, "raw_rough": raw_r_rgba[..., 0], "guarded_rough": gr})
+
+qa_report = evaluate_marso_material_drift(sem_rgb, raw_alb_rgba[..., :3], grd_rgb, **qa_kw)
+(out_dir / "marso_qa_report.json").write_text(json.dumps(qa_report, indent=2))
+
+bpy.ops.wm.save_as_mainfile(filepath=str(blend_p))
+gcol = bpy.data.collections.get("Glass")
+glass_objs = list(gcol.objects) if gcol is not None else []
+bpy.ops.object.select_all(action="DESELECT")
+if working:
+    working.select_set(True)
+for g in glass_objs:
+    g.select_set(True)
+bpy.ops.export_scene.gltf(
+    filepath=str(out_dir / "hybrid_final_marso.glb"),
+    export_format="GLB",
+    use_selection=True,
+    export_apply=True,
+)
+
+if cfg.get("rerender", True) and working is not None:
+    scene = bpy.context.scene
+    scene.render.engine = "CYCLES"
+    scene.cycles.device = "CPU"
+    scene.cycles.use_denoising = True
+    scene.view_settings.view_transform = "AgX"
+    scene.render.image_settings.file_format = "PNG"
+    objs = [working] + glass_objs
+    mn = Vector((1e9, 1e9, 1e9))
+    mx = Vector((-1e9, -1e9, -1e9))
+    for o in objs:
+        for c in o.bound_box:
+            wc = o.matrix_world @ Vector(c)
+            mn.x, mn.y, mn.z = min(mn.x, wc.x), min(mn.y, wc.y), min(mn.z, wc.z)
+            mx.x, mx.y, mx.z = max(mx.x, wc.x), max(mx.y, wc.y), max(mx.z, wc.z)
+    center = (mn + mx) * 0.5
+    radius = max(0.05, (mx - mn).length * 0.5)
+    for o in list(scene.objects):
+        if o.type in ("LIGHT", "CAMERA") or o.name == "__hybrid_shadow_ground":
+            bpy.data.objects.remove(o, do_unlink=True)
+    bpy.ops.mesh.primitive_circle_add(vertices=64, radius=radius * 8.0, fill_type="NGON", location=(center.x, center.y, mn.z - max(0.001, radius * 0.004)))
+    gnd = bpy.context.active_object
+    gnd.name = "__hybrid_shadow_ground"
+    gnd.is_shadow_catcher = True
+    scale_e = (radius / 4.0) ** 2
+    for lname, loc, energy, sz, col in [
+        ("KeyLight_H", center + Vector((radius * 1.8, -radius * 2.2, radius * 2.0)), 1800 * scale_e, radius * 1.2, (1.0, 0.95, 0.88)),
+        ("FillLight_H", center + Vector((-radius * 2.0, -radius * 1.4, radius * 1.0)), 650 * scale_e, radius * 1.6, (0.82, 0.90, 1.0)),
+        ("RimLight_H", center + Vector((-radius * 1.0, radius * 2.4, radius * 1.8)), 1100 * scale_e, radius * 1.0, (0.95, 0.98, 1.0)),
+        ("TopSoftbox_H", center + Vector((radius * 0.7, radius * 2.1, radius * 2.1)), 750 * scale_e, radius * 2.2, (0.96, 0.98, 1.0)),
+        ("UnderBounce_H", center + Vector((radius * 0.4, -radius * 1.2, -radius * 2.0)), 650 * scale_e, radius * 2.0, (0.90, 0.93, 1.0)),
+    ]:
+        ld = bpy.data.lights.new(lname, type="AREA")
+        ld.energy = energy
+        ld.size = sz
+        ld.color = col
+        lo = bpy.data.objects.new(lname, ld)
+        scene.collection.objects.link(lo)
+        lo.location = loc
+        lo.rotation_euler = (center - loc).to_track_quat("-Z", "Y").to_euler()
+    cam_d = bpy.data.cameras.new("Cam_H")
+    cam_d.lens = 50.0
+    cam_o = bpy.data.objects.new("Cam_H", cam_d)
+    scene.collection.objects.link(cam_o)
+    scene.camera = cam_o
+    hero_sz = int(cfg.get("hero_size", 1024))
+    hero_spp = int(cfg.get("hero_samples", 64))
+    cam_o.location = center + Vector((0.60, -0.74, 0.32)).normalized() * (radius * 2.75)
+    cam_o.rotation_euler = (center - cam_o.location).to_track_quat("-Z", "Y").to_euler()
+    scene.render.resolution_x = hero_sz
+    scene.render.resolution_y = hero_sz
+    scene.cycles.samples = hero_spp
+    scene.render.filepath = str(out_dir / "hybrid_marso_hero.png")
+    bpy.ops.render.render(write_still=True)
+
+Path(cfg["result_json"]).write_text(json.dumps({
+    "albedo_guard_stats": alb_stats,
+    "pbr_guard_stats": pbr_stats,
+    "post_guard_qa_report": qa_report,
+    "rerendered": bool(cfg.get("rerender", True)),
+}, indent=2))
+'''
+
+
+def reapply_marso_guards(
+    out_dir: Path | str,
+    *,
+    blender_bin: Path | str | None = None,
+    rerender: bool = True,
+    textures_only: bool = False,
+    hero_size: int = 1024,
+    hero_samples: int = 64,
+    albedo_kwargs: dict[str, Any] | None = None,
+    pbr_kwargs: dict[str, Any] | None = None,
+    timeout_sec: float = 600.0,
+) -> dict[str, Any]:
+    """Re-run Semantic Albedo & PBR Guards on saved `marso_*_raw.png` at `$0` Marso API cost.
+
+    When `textures_only=True`, runs purely in Python/PIL without launching Blender and emits
+    updated PNGs + `marso_qa_report.json`. Otherwise also swaps packed images inside
+    `hybrid_final_marso.blend`, re-exports `hybrid_final_marso.glb`, and optionally re-renders.
+    """
+    out_p = Path(out_dir).resolve()
+    sem_p = out_p / "coevo_basecolor_atlas.png"
+    raw_alb_p = out_p / "marso_albedo_raw.png"
+    if not sem_p.exists() or not raw_alb_p.exists():
+        raise FileNotFoundError(f"Expected {sem_p.name} and {raw_alb_p.name} in {out_p}")
+
+    if textures_only:
+        from PIL import Image
+
+        sem_rgb = np.asarray(Image.open(sem_p).convert("RGB"), dtype=np.float32) / 255.0
+        raw_rgb = np.asarray(Image.open(raw_alb_p).convert("RGB"), dtype=np.float32) / 255.0
+        grd_rgb, alb_stats = apply_semantic_albedo_guard(sem_rgb, raw_rgb, **(albedo_kwargs or {}))
+        Image.fromarray(np.clip(np.round(grd_rgb * 255.0), 0, 255).astype(np.uint8)).save(out_p / "marso_albedo.png")
+
+        pbr_stats = None
+        qa_kw: dict[str, Any] = {}
+        spec_p = out_p / "coevo_specular_mask.png"
+        if spec_p.exists():
+            sp = np.asarray(Image.open(spec_p).convert("RGBA"), dtype=np.float32) / 255.0
+            sem_m, sem_r = sp[..., 0], sp[..., 1]
+            valid_uv = (0.299 * sem_rgb[..., 0] + 0.587 * sem_rgb[..., 1] + 0.114 * sem_rgb[..., 2]) > 0.015
+            raw_m_p = out_p / "marso_metallic_raw.png"
+            raw_r_p = out_p / "marso_roughness_raw.png"
+            rm = (np.asarray(Image.open(raw_m_p).convert("L"), dtype=np.float32) / 255.0) if raw_m_p.exists() else None
+            rr = (np.asarray(Image.open(raw_r_p).convert("L"), dtype=np.float32) / 255.0) if raw_r_p.exists() else None
+            if rm is not None or rr is not None:
+                gm, gr, pbr_stats = apply_semantic_pbr_guard(sem_m, sem_r, rm, rr, valid_mask=valid_uv, **(pbr_kwargs or {}))
+                if gm is not None:
+                    Image.fromarray(np.clip(np.round(gm * 255.0), 0, 255).astype(np.uint8)).save(out_p / "marso_metallic.png")
+                    qa_kw.update({"sem_metal": sem_m, "raw_metal": rm, "guarded_metal": gm})
+                if gr is not None:
+                    Image.fromarray(np.clip(np.round(gr * 255.0), 0, 255).astype(np.uint8)).save(out_p / "marso_roughness.png")
+                    qa_kw.update({"sem_rough": sem_r, "raw_rough": rr, "guarded_rough": gr})
+
+        qa_report = evaluate_marso_material_drift(sem_rgb, raw_rgb, grd_rgb, **qa_kw)
+        (out_p / "marso_qa_report.json").write_text(json.dumps(qa_report, indent=2))
+        return {
+            "albedo_guard_stats": alb_stats,
+            "pbr_guard_stats": pbr_stats,
+            "post_guard_qa_report": qa_report,
+            "rerendered": False,
+        }
+
+    from blender_backend import find_blender_binary
+
+    found_bin = find_blender_binary(blender_bin)
+    if found_bin is None:
+        raise FileNotFoundError("Blender binary not found for reapply_marso_guards.")
+    with tempfile.TemporaryDirectory(prefix="coevo_reapply_guard_") as td:
+        td_p = Path(td)
+        script_p = td_p / "reapply.py"
+        cfg_p = td_p / "cfg.json"
+        res_p = td_p / "res.json"
+        script_p.write_text(_BLENDER_REAPPLY_SCRIPT)
+        cfg_p.write_text(json.dumps({
+            "coevolution_dir": str(Path(__file__).resolve().parent),
+            "out_dir": str(out_p),
+            "rerender": bool(rerender),
+            "hero_size": int(hero_size),
+            "hero_samples": int(hero_samples),
+            "albedo_kwargs": dict(albedo_kwargs or {}),
+            "pbr_kwargs": dict(pbr_kwargs or {}),
+            "result_json": str(res_p),
+        }))
+        proc = subprocess.run(
+            [str(found_bin), "--background", "--python-exit-code", "1", "--python", str(script_p), "--", str(cfg_p)],
+            timeout=timeout_sec,
+        )
+        if proc.returncode != 0 or not res_p.exists():
+            raise RuntimeError(f"reapply_marso_guards failed (exit={proc.returncode})")
+        return json.loads(res_p.read_text())

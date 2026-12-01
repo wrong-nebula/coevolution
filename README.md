@@ -65,6 +65,26 @@ Across subsequent generations, painted ornament is promoted into real 3D geometr
 
 ---
 
+## Stage 3: Universal Blender 5.x → Marso 4K PBR Handoff
+
+`coevolution/marso_handoff.py` (`python3 coevolution/cli.py marso-handoff`) turns any watertight Stage 2 `.blend` asset into production 4K measured PBR maps + `.blend` + `.glb` across arbitrary scales (`0.4 m` props to `15 m+` architecture):
+
+![Multi-domain 4K PBR showcase across Architecture, Sub-Meter Prop, Vehicle, and Curved SDS Furniture](docs/assets/fig_multidomain_marso_4k.jpg)
+
+1. **Auto-Detected Multi-Domain Visibility (`visibility_mode="auto"`)** — Geometrically classifies grounded structures (`ground_overhang`, 19-view rig with `-20°` overhang ring) vs. 360° assets (`full_sphere`, 26-view spherical rig with `1.0x` underside texel preservation).
+2. **Backface-Enclosure Interior Face Culling (`cull_interior_faces=True`)** — 9-ray outward-hemisphere backface-enclosure test + 1-ring topological safety halo deletes strictly buried internal overlap triangles before `xatlas` while preserving air cavities (wheel wells, slots, louvers) with zero holes.
+3. **Scale-Invariant Pre-`xatlas` Dual-Split Visibility Packing (`xatlas_dual_vis`)** — Pre-normalizes geometry (`radius -> 50.0`) so `xatlas` never collapses sub-meter micro-bevels (`0` degenerate UVs across a 10-asset multi-domain Pareto corpus spanning `0.42 m–6.50 m`), with adaptive 4K padding (`6/5/4 px`) and `Glass` isolate & restore.
+4. **Universal Semantic Albedo & Metallic/Roughness Drift Guards + Automated QA (`marso_qa_report.json`)** — Bakes Stage-2 semantic `(R=Metallic, G=Roughness, B=Coat, A=w(x))` in a single pass alongside `coevo_basecolor_atlas.png`; heals bleached wood/livery, collapsed mid-tones, neutral chroma bleed/blotches, dielectric-to-metal bleed, and matte/gloss inversions while preserving 4K high-frequency micro-grain. Tunable post-hoc at `$0` API cost via `coevolution/cli.py reapply-guard`.
+
+| Domain | Asset | Visibility Mode | Interior Culled | Visible UV % | Underside Ratio | Degenerate UVs |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Architecture** | Venetian Customs House | `ground_overhang` | — | `49.8%` *(dual-split)* | `0.992` | `0` |
+| **Sub-Meter Prop** | Tactical Modern Carbine | `full_sphere` | — | `54.5%` (`5,323 px/m`) | `0.999` | `0` |
+| **Vehicle** | 1980s Group B Rally Coupe | `full_sphere` | `6,209` tris (`5.35%`) | `59.4%` (`487 px/m`) | `0.999` | `0` |
+| **Curved SDS Furniture** | Molded-Walnut Lounge Chair | `full_sphere` | `7.01%` area | `67.5%` (`1,932 px/m`) | `1.000` | `0` |
+
+---
+
 ## Quickstart
 
 ### 1. Install, Verify & Benchmark (`$0`, Pure CPU)
@@ -107,13 +127,33 @@ python3 coevolution/cli.py pipeline --views-dir <gen_dir>/views --glb <blockout.
 python3 coevolution/cli.py offline-v3 --views-dir <gen_dir>/views --glb <blockout.glb>
 ```
 
+### 4. Stage 3 Blender 5.x → Marso 4K PBR Handoff & `$0` Guard Re-Application
+
+```bash
+# $0 dry-run preflight (interior culling, dual-split xatlas UVs, 2K semantic + PBR mask bake)
+python3 coevolution/cli.py marso-handoff \
+  --blend <stage2_asset.blend> \
+  --out-dir <out_dir>/stage3_4k \
+  --prompt "<material craft description>" \
+  --dry-run
+
+# Full live Marso 4K PBR retexture + 4-mode albedo & PBR guards + marso_qa_report.json
+python3 coevolution/cli.py marso-handoff \
+  --blend <stage2_asset.blend> \
+  --out-dir <out_dir>/stage3_4k \
+  --prompt "<material craft description>"
+
+# Tune or re-apply albedo & PBR drift guards on saved marso_*_raw.png at $0 API cost
+python3 coevolution/cli.py reapply-guard --out-dir <out_dir>/stage3_4k
+```
+
 ---
 
 ## For AI Agents
 
 - **[`llms.txt`](llms.txt)** — Machine-readable reference (CLI contracts, data schemas, coordinate conventions, cost guardrails, and engineering limits).
 - **[`SKILL.md`](SKILL.md)** — Drop-in Agent Skill instructions for Claude Code, OpenCode, and compatible harnesses.
-- **[`coevolution/cli.py`](coevolution/cli.py)** — Unified entrypoint (`doctor`, `test`, `bench`, `pipeline`, `sam3`, `hull`, `proposals`, `depth`, `bake`, `offline-v3`) with `$0` offline defaults.
+- **[`coevolution/cli.py`](coevolution/cli.py)** — Unified entrypoint (`doctor`, `test`, `bench`, `pipeline`, `sam3`, `hull`, `proposals`, `depth`, `bake`, `offline-v3`, `marso-handoff`, `reapply-guard`) with `$0` offline defaults.
 
 ---
 
@@ -138,6 +178,8 @@ coevolution/
   visual_hull_3d.py          # 3D visual hull CLI (--backend instancerecon --num-volumes 4 --fine-refine)
   discover_proposals.py      # Grounded 3D proposal discovery (--clustering instancerecon --sam3-masks)
   local_mapanything.py       # Calibrated MapAnything metric depth, consistency & sculpting guides
+  blender_backend.py         # Persistent Blender 5.x worker backend & Catmull-Clark SDS primitives
+  marso_handoff.py           # Stage 3 Blender -> Marso 4K PBR handoff, interior culler & drift guards
   agent_sculptor.py          # Autonomous parametric mesh sculptor
   run_coevolution_v3.mjs     # End-to-end generation loop orchestrator
   village_aerial/            # Multi-building alpine village generator & Fast-SDF GI baker

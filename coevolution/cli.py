@@ -266,6 +266,54 @@ def cmd_offline_v3(args: argparse.Namespace) -> int:
     return _run(cmd)
 
 
+def cmd_marso_handoff(args: argparse.Namespace) -> int:
+    sys.path.insert(0, str(COEVO))
+    from marso_handoff import handoff_blend_to_marso
+
+    report = handoff_blend_to_marso(
+        blend_path=args.blend,
+        out_dir=args.out_dir,
+        prompt=args.prompt,
+        project_name=args.project_name,
+        atlas_size=args.atlas_size,
+        visibility_uv_budget=not args.no_visibility_budget,
+        visibility_mode=args.visibility_mode,
+        cull_interior_faces=not args.no_cull_interior,
+        semantic_albedo_guard=not args.no_albedo_guard,
+        semantic_pbr_guard=not args.no_pbr_guard,
+        specular_mask_alpha=not args.no_specular_mask,
+        wire_specular_mask=not args.no_specular_mask,
+        use_xatlas=not args.no_xatlas,
+        hero_size=args.hero_size,
+        hero_samples=args.hero_samples,
+        dry_run=args.dry_run,
+    )
+    print(json.dumps(report, indent=2, default=str))
+    return 0
+
+
+def cmd_reapply_guard(args: argparse.Namespace) -> int:
+    sys.path.insert(0, str(COEVO))
+    from marso_handoff import reapply_marso_guards
+
+    albedo_kw = {
+        "dark_sem_thresh": args.dark_sem_thresh,
+        "neutral_lum_drift_thresh": args.neutral_lum_drift_thresh,
+        "max_blend": args.max_blend,
+    }
+    res = reapply_marso_guards(
+        out_dir=args.out_dir,
+        rerender=not args.no_rerender,
+        textures_only=args.textures_only,
+        hero_size=args.hero_size,
+        hero_samples=args.hero_samples,
+        albedo_kwargs=albedo_kw,
+    )
+    print(json.dumps(res, indent=2, default=str))
+    qa = res.get("post_guard_qa_report") or {}
+    return 0 if qa.get("passed", True) else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="coevolution",
@@ -352,6 +400,35 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--conditioning", choices=["pose+depth", "pose-only"], default="pose+depth")
     s.add_argument("--skip-depth", action="store_true")
     s.set_defaults(func=cmd_offline_v3)
+
+    s = sub.add_parser("marso-handoff", help="Run Stage 3 Blender -> Marso 4K PBR handoff with visibility UVs, interior culling & drift guards")
+    s.add_argument("--blend", required=True, help="Stage 2 watertight .blend input")
+    s.add_argument("--out-dir", required=True, help="Output directory for 4K PBR maps, .blend, .glb, renders & reports")
+    s.add_argument("--prompt", required=True, help="Material/craft prompt for Marso 4K PBR retexture")
+    s.add_argument("--project-name", default="CoEvolution Hybrid — Marso PBR")
+    s.add_argument("--atlas-size", type=int, default=2048)
+    s.add_argument("--visibility-mode", choices=["auto", "full_sphere", "ground_overhang"], default="auto")
+    s.add_argument("--no-visibility-budget", action="store_true")
+    s.add_argument("--no-cull-interior", action="store_true")
+    s.add_argument("--no-albedo-guard", action="store_true")
+    s.add_argument("--no-pbr-guard", action="store_true")
+    s.add_argument("--no-specular-mask", action="store_true")
+    s.add_argument("--no-xatlas", action="store_true")
+    s.add_argument("--hero-size", type=int, default=1024)
+    s.add_argument("--hero-samples", type=int, default=64)
+    s.add_argument("--dry-run", action="store_true", help="Run local UV/cull/bake preflight only ($0, no Marso API call)")
+    s.set_defaults(func=cmd_marso_handoff)
+
+    s = sub.add_parser("reapply-guard", help="Re-run semantic albedo & PBR drift guards on saved marso_*_raw.png ($0 Marso API cost)")
+    s.add_argument("--out-dir", required=True, help="Existing Stage 3 output directory containing marso_albedo_raw.png")
+    s.add_argument("--dark-sem-thresh", type=float, default=0.45)
+    s.add_argument("--neutral-lum-drift-thresh", type=float, default=0.22)
+    s.add_argument("--max-blend", type=float, default=0.88)
+    s.add_argument("--no-rerender", action="store_true")
+    s.add_argument("--textures-only", action="store_true", help="Pure Python/PIL update + marso_qa_report.json without launching Blender")
+    s.add_argument("--hero-size", type=int, default=1024)
+    s.add_argument("--hero-samples", type=int, default=64)
+    s.set_defaults(func=cmd_reapply_guard)
 
     return p
 

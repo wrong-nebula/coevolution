@@ -35,6 +35,8 @@ Prefer `python3 coevolution/cli.py <subcommand>` over calling internal scripts d
 - `python3 coevolution/cli.py depth --mode views --views-dir <views> [--conditioning pose+depth|pose-only]` — Local MapAnything calibrated metric depth (`$0`).
 - `python3 coevolution/cli.py bake --glb <mesh.glb> --views-dir <views> --out-dir <out> [--uv-mode xatlas|planar] [--poisson-solver sparse|jacobi] [--material-map <json>]` — Conformal `xatlas` + float32 sparse Screened-Poisson UV albedo & PBR bake (`$0`).
 - `python3 coevolution/cli.py offline-v3 --views-dir <views> [--glb <mesh.glb>] [--skip-depth]` — Full `$0` offline perception & bake pass.
+- `python3 coevolution/cli.py marso-handoff --blend <stage2.blend> --out-dir <out> --prompt "<prompt>" [--visibility-mode auto|full_sphere|ground_overhang] [--no-cull-interior] [--dry-run]` — Stage 3 Blender 5.x → Marso 4K PBR handoff (`--dry-run` runs UV/cull/bake preflight at `$0`; live mode submits Marso 4K retexture, applies 4-mode semantic albedo & metallic/roughness drift guards with packed-image swap, restores `Glass`, exports `.blend`/`.glb`, and writes `marso_handoff_report.json` + `marso_qa_report.json`).
+- `python3 coevolution/cli.py reapply-guard --out-dir <stage3_dir> [--textures-only] [--no-rerender] [--dark-sem-thresh 0.45] [--neutral-lum-drift-thresh 0.22]` — Re-apply semantic albedo & PBR drift guards on saved `marso_*_raw.png` at `$0` Marso API cost and emit updated `marso_qa_report.json`.
 
 ## Input & Output Data Contracts
 
@@ -63,6 +65,13 @@ Import directly when integrating into another 3D reconstruction or world-modelin
 - `fuse_colored_tsdf(...)` — Per-volume TSDF fusion with other-volume free-space carving and depth-jump unassigned borders (`tau=0.08 m`).
 - `refine_shifted_seam_tsdf(...)` — Shifted-seam 5 cm local refinement over active cluster and thin-instance AABBs.
 - `run_instancerecon_visual_hull(...)` — End-to-end single-call pipeline.
+
+### Stage 3 Blender → Marso 4K PBR API (`coevolution/marso_handoff.py`)
+- `handoff_blend_to_marso(...)` — End-to-end headless Blender 5.x → Marso 4K PBR handoff with auto `full_sphere`/`ground_overhang` visibility, backface-enclosure interior culling, scale-normalized `xatlas_dual_vis`, `Glass` isolate & restore, and semantic drift guards.
+- `apply_semantic_albedo_guard(sem_srgb, mar_srgb, ...)` — Pure-NumPy 4-mode semantic albedo drift guard (dark recesses, bleached wood, bidirectional colored collapse/bleach, neutral chroma bleed & blotches).
+- `apply_semantic_pbr_guard(sem_metal, sem_rough, mar_metal, mar_rough, ...)` — Pure-NumPy 4-mode semantic metallic & roughness drift guard.
+- `evaluate_marso_material_drift(...)` — Deterministic `$0` post-guard QA verifier producing `marso_qa_report.json`.
+- `reapply_marso_guards(out_dir, ...)` — `$0` guard re-application, packed-image swap, `.glb` re-export, and optional studio re-render.
 
 ## Hard Guardrails & Pitfalls for Agents
 

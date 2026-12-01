@@ -716,6 +716,77 @@ def test_strictly_interior_face_culling_preserves_crevices_and_packs_pbr(tmp_pat
     assert float(arr[:, :, 1][valid].min()) < 0.25   # chrome roughness in G
 
 
+def test_post_marso_material_drift_verifier_and_cli(tmp_path: Path):
+    """Verify evaluate_marso_material_drift, $0 reapply_marso_guards(textures_only=True), and CLI subcommands."""
+    import numpy as np
+    from PIL import Image
+    from cli import build_parser
+    from marso_handoff import (
+        apply_semantic_albedo_guard,
+        apply_semantic_pbr_guard,
+        evaluate_marso_material_drift,
+        reapply_marso_guards,
+    )
+
+    # 1. Verify CLI parser exposes marso-handoff and reapply-guard with expected flags
+    parser = build_parser()
+    a1 = parser.parse_args(["marso-handoff", "--blend", "in.blend", "--out-dir", "out", "--prompt", "test", "--dry-run"])
+    assert a1.command == "marso-handoff" and a1.dry_run is True and a1.visibility_mode == "auto"
+    a2 = parser.parse_args(["reapply-guard", "--out-dir", "out", "--textures-only", "--no-rerender"])
+    assert a2.command == "reapply-guard" and a2.textures_only is True and a2.no_rerender is True
+
+    # 2. Create synthetic raw Marso drift textures (chroma bleed + bleached crimson + metal bleed + matte gloss drift)
+    sem = np.zeros((128, 128, 3), dtype=np.float32)
+    raw = np.zeros((128, 128, 3), dtype=np.float32)
+    sem[:, :64] = [0.24, 0.24, 0.25]  # neutral charcoal
+    raw[:, :64] = [0.23, 0.23, 0.24]
+    raw[20:60, 10:50] = [0.80, 0.35, 0.10]  # orange bleed
+    sem[:, 64:] = [0.83, 0.31, 0.29]  # crimson livery
+    raw[:, 64:] = [0.84, 0.78, 0.77]  # bleached white/pink
+
+    sem_m = np.zeros((128, 128), dtype=np.float32)
+    sem_r = np.full((128, 128), 0.88, dtype=np.float32)
+    raw_m = np.full((128, 128), 0.70, dtype=np.float32)  # dielectric-to-metal bleed
+    raw_r = np.full((128, 128), 0.22, dtype=np.float32)  # matte-to-gloss drift
+
+    grd_alb, _ = apply_semantic_albedo_guard(sem, raw)
+    grd_m, grd_r, _ = apply_semantic_pbr_guard(sem_m, sem_r, raw_m, raw_r)
+    qa = evaluate_marso_material_drift(
+        sem, raw, grd_alb,
+        sem_metal=sem_m, raw_metal=raw_m, guarded_metal=grd_m,
+        sem_rough=sem_r, raw_rough=raw_r, guarded_rough=grd_r,
+    )
+    assert qa["passed"] is True
+    assert qa["albedo"]["raw"]["chroma_bleed_pct"] > 5.0
+    assert qa["albedo"]["guarded"]["chroma_bleed_pct"] < 1.0
+    assert qa["albedo"]["raw"]["color_drift_pct"] > 30.0
+    assert qa["albedo"]["guarded"]["color_drift_pct"] < 2.0
+    assert qa["pbr"]["metallic"]["raw_bleed_pct"] > 80.0
+    assert qa["pbr"]["metallic"]["guarded_bleed_pct"] < 1.0
+    assert qa["pbr"]["roughness"]["raw_matte_gloss_pct"] > 80.0
+    assert qa["pbr"]["roughness"]["guarded_matte_gloss_pct"] < 1.0
+
+    # 3. Verify reapply_marso_guards(textures_only=True) end-to-end on disk ($0, no Blender needed)
+    stage3 = tmp_path / "stage3"
+    stage3.mkdir()
+    Image.fromarray((sem * 255).astype(np.uint8)).save(stage3 / "coevo_basecolor_atlas.png")
+    Image.fromarray((raw * 255).astype(np.uint8)).save(stage3 / "marso_albedo_raw.png")
+    sp_rgba = np.zeros((128, 128, 4), dtype=np.uint8)
+    sp_rgba[..., 0] = (sem_m * 255).astype(np.uint8)
+    sp_rgba[..., 1] = (sem_r * 255).astype(np.uint8)
+    sp_rgba[..., 3] = 20
+    Image.fromarray(sp_rgba, mode="RGBA").save(stage3 / "coevo_specular_mask.png")
+    Image.fromarray((raw_m * 255).astype(np.uint8), mode="L").save(stage3 / "marso_metallic_raw.png")
+    Image.fromarray((raw_r * 255).astype(np.uint8), mode="L").save(stage3 / "marso_roughness_raw.png")
+
+    res = reapply_marso_guards(stage3, textures_only=True)
+    assert res["post_guard_qa_report"]["passed"] is True
+    assert (stage3 / "marso_albedo.png").is_file()
+    assert (stage3 / "marso_metallic.png").is_file()
+    assert (stage3 / "marso_roughness.png").is_file()
+    assert (stage3 / "marso_qa_report.json").is_file()
+
+
 @pytest.mark.skipif(not HAS_BLENDER, reason="Blender binary not installed")
 def test_gtr_mesh_dual_split_xatlas_generalization_unseen_geometries(tmp_path: Path):
     """Prove pre-xatlas dual-split visibility packing generalizes across 3 unseen architectural topologies."""
