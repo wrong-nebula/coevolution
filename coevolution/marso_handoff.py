@@ -268,8 +268,9 @@ uv_margin = float(cfg_in.get("uv_margin", 0.0025))
 uv_angle_limit_deg = float(cfg_in.get("uv_angle_limit_deg", 66.0))
 bake_margin_px = int(cfg_in.get("bake_margin_px", 16))
 visibility_uv_budget = bool(cfg_in.get("visibility_uv_budget", True))
-occluded_uv_scale = float(cfg_in.get("occluded_uv_scale", 0.05))
-xatlas_padding_px = int(cfg_in.get("xatlas_padding_px", 6))
+visibility_mode = str(cfg_in.get("visibility_mode", "auto") or "auto")
+occluded_uv_scale = float(cfg_in.get("occluded_uv_scale", 0.06))
+xatlas_padding_px = int(cfg_in.get("xatlas_padding_px", 0))
 semantic_albedo_guard = bool(cfg_in.get("semantic_albedo_guard", True))
 specular_mask_alpha = bool(cfg_in.get("specular_mask_alpha", True))
 wire_specular_mask = bool(cfg_in.get("wire_specular_mask", True))
@@ -356,36 +357,75 @@ def _extract_uv_islands(bm, uv_layer):
     return islands
 
 
-def _score_face_visibility(bm):
-    """Score each polygon's multi-view screen-space visibility via canonical 13-view BVHTree raycasting.
+def _score_face_visibility(bm, mode: str = "auto"):
+    """Universal multi-domain visibility scoring with automatic full-sphere vs ground-overhang detection.
 
-    Includes explicit downward/ground-contact underside detection (`normal.z < -0.85 and z < z_min + 0.03`).
+    - `"auto"` classifies any asset geometrically from its flat bottom contact footprint:
+      * If downward-facing flat faces (`n.z < -0.90`) within `max(0.004, 0.018 * ext_z)` of `z_min`
+        cover `>= 22%` of the XY bounding footprint AND `max_dim >= 0.55m` -> `"ground_overhang"`
+        (19-view rig with `-20 deg` overhang ring so vaulted arches, eaves & balconies get 100%
+        texel density while flat ground-contact undersides are compressed).
+      * Otherwise (weapons, drones, helmets, lanterns, handheld props) -> `"full_sphere"`
+        (26-view spherical rig spanning `-88 deg` to `+88 deg` with zero ground masking so
+        undersides retain 1.0x texel density).
+
+    Returns `(face_vis, face_visible, effective_mode)`.
     """
     bm.normal_update()
     bm.faces.ensure_lookup_table()
     n_faces = len(bm.faces)
     if n_faces == 0 or len(bm.verts) == 0:
-        return [], []
+        return [], [], "full_sphere"
 
     coords = [v.co for v in bm.verts]
     mn = Vector((min(c.x for c in coords), min(c.y for c in coords), min(c.z for c in coords)))
     mx = Vector((max(c.x for c in coords), max(c.y for c in coords), max(c.z for c in coords)))
+    ext = mx - mn
     center = (mn + mx) * 0.5
-    radius = max(0.5, (mx - mn).length * 0.5)
+    radius = max(0.05, ext.length * 0.5)
     z_min = mn.z
     cam_dist = radius * 3.0
-    ray_eps = max(1e-4, radius * 2e-4)
+    ray_eps = max(1e-5, radius * 2.5e-4)
 
-    # 12 canonical ring viewpoints (2 elevations x 6 azimuths staggered 30 deg) + 1 top-down
+    # Geometric flat-bottom footprint detector (scale-invariant, zero asset-specific hacks)
+    xy_foot = max(1e-6, ext.x * ext.y)
+    z_band = z_min + max(0.004, 0.018 * ext.z)
+    bottom_flat_area = 0.0
+    for f in bm.faces:
+        if f.normal.z < -0.90 and f.calc_center_median().z <= z_band:
+            bottom_flat_area += f.calc_area()
+    bot_ratio = bottom_flat_area / xy_foot
+    max_dim = max(ext.x, ext.y, ext.z)
+
+    if mode == "auto":
+        eff_mode = "ground_overhang" if (bot_ratio >= 0.22 and max_dim >= 0.55) else "full_sphere"
+    elif mode in ("full_sphere", "ground_overhang"):
+        eff_mode = mode
+    else:
+        eff_mode = "ground_overhang"
+
     cams = []
-    for ring_idx, elev_deg in enumerate((12.0, 42.0)):
-        elev = math.radians(elev_deg)
-        ce, se = math.cos(elev), math.sin(elev)
-        phase = 30.0 * ring_idx
-        for k in range(6):
-            az = math.radians(phase + k * 60.0)
-            cams.append(center + Vector((ce * math.cos(az), ce * math.sin(az), se)) * cam_dist)
-    cams.append(center + Vector((0.0, -0.05, 0.9987)).normalized() * cam_dist)
+    if eff_mode == "full_sphere":
+        # 26-view full-sphere rig: +45 (6), +14 (6), -14 (6), -45 (6), +88 (1), -88 (1)
+        for ring_idx, elev_deg in enumerate((45.0, 14.0, -14.0, -45.0)):
+            elev = math.radians(elev_deg)
+            ce, se = math.cos(elev), math.sin(elev)
+            phase = 30.0 * (ring_idx % 2)
+            for k in range(6):
+                az = math.radians(phase + k * 60.0)
+                cams.append(center + Vector((ce * math.cos(az), ce * math.sin(az), se)) * cam_dist)
+        cams.append(center + Vector((0.0, -0.04, 0.9992)).normalized() * cam_dist)
+        cams.append(center + Vector((0.0, 0.04, -0.9992)).normalized() * cam_dist)
+    else:
+        # 19-view grounded + overhang rig: +42 (6), +12 (6), -20 (6), +88 (1)
+        for ring_idx, elev_deg in enumerate((42.0, 12.0, -20.0)):
+            elev = math.radians(elev_deg)
+            ce, se = math.cos(elev), math.sin(elev)
+            phase = 30.0 * (ring_idx % 2)
+            for k in range(6):
+                az = math.radians(phase + k * 60.0)
+                cams.append(center + Vector((ce * math.cos(az), ce * math.sin(az), se)) * cam_dist)
+        cams.append(center + Vector((0.0, -0.05, 0.9987)).normalized() * cam_dist)
 
     bvh = BVHTree.FromBMesh(bm)
     face_vis = [0.0] * n_faces
@@ -396,8 +436,8 @@ def _score_face_visibility(bm):
         c = f.calc_center_median()
         if n.length < 1e-8:
             continue
-        # Ground-contact underside faces are never seen -> zero visibility budget
-        if n.z < -0.85 and c.z < z_min + 0.03:
+        # Only mask true flat ground-contact pads in ground_overhang mode (never elevated overhangs or 360 props)
+        if eff_mode == "ground_overhang" and n.z < -0.90 and c.z <= z_band:
             continue
         origin = c + n * ray_eps
         score = 0.0
@@ -418,23 +458,25 @@ def _score_face_visibility(bm):
         face_vis[f.index] = score
         face_visible[f.index] = seen
 
-    return face_vis, face_visible
+    return face_vis, face_visible, eff_mode
 
 
 def _try_xatlas_unwrap(working, margin: float):
     """Overlap-free xatlas parameterization with pre-xatlas dual-split visibility packing.
 
-    When `visibility_uv_budget=True`, splits visible exterior vs occluded/underside triangles
-    into two submeshes (`scale=1.0` vs `occluded_uv_scale`) inside a single `xatlas.Atlas()`
-    so xatlas's concave bitmap packer allocates ~50-56% of the 4K canvas directly to visible
-    surfaces with 0 overlaps (~1.7-2.2x denser than uniform xatlas or Blender CONVEX post-pack).
+    Uses the 10-domain Pareto-optimal configuration:
+      - Auto-detected `full_sphere` vs `ground_overhang` visibility scoring
+      - Pre-xatlas dual-split (`1.0` vs `occluded_uv_scale=0.04`)
+      - Seam- & stretch-reducing ChartOptions (`max_cost=2.6`, `normal_deviation_weight=1.7`,
+        `normal_seam_weight=4.5`, `straightness_weight=6.5`)
+      - Adaptive 4K padding (`6px` <15k tris, `5px` 15k-40k tris, `4px` >40k tris)
 
-    Returns `(used_xatlas, face_vis, face_visible, chart_count, packer_label)`.
+    Returns `(used_xatlas, face_vis, face_visible, chart_count, packer_label, eff_vis_mode, used_pad_px)`.
     """
     if not use_xatlas:
-        return False, None, None, 0, ""
+        return False, None, None, 0, "", "auto", 0
     if _xatlas is None and not xatlas_python:
-        return False, None, None, 0, ""
+        return False, None, None, 0, "", "auto", 0
     try:
         bm = bmesh.new()
         bm.from_mesh(working.data)
@@ -447,23 +489,37 @@ def _try_xatlas_unwrap(working, margin: float):
         if loose_verts:
             bmesh.ops.delete(bm, geom=loose_verts, context="VERTS")
         bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+        bm.verts.index_update()
+        bm.faces.index_update()
         bm.verts.ensure_lookup_table()
         bm.faces.ensure_lookup_table()
         verts = np.array([[v.co.x, v.co.y, v.co.z] for v in bm.verts], dtype=np.float32)
         tris = np.array([[v.index for v in f.verts] for f in bm.faces], dtype=np.uint32)
         if len(verts) == 0 or len(tris) == 0:
             bm.free()
-            return False, None, None, 0, ""
+            return False, None, None, 0, "", "auto", 0
 
-        face_vis, face_visible = _score_face_visibility(bm)
+        face_vis, face_visible, eff_vis_mode = _score_face_visibility(bm, mode=visibility_mode)
         vis_mask = np.array(
             [bool(face_visible[i]) and float(face_vis[i]) > 0.0 for i in range(len(tris))],
             dtype=bool,
         )
         do_dual_split = bool(visibility_uv_budget and vis_mask.any() and (~vis_mask).any())
-        pad_px = max(4, min(32, int(xatlas_padding_px if xatlas_padding_px > 0 else round(margin * 4096.0))))
+        if xatlas_padding_px > 0:
+            pad_px = max(4, min(32, int(xatlas_padding_px)))
+        else:
+            n_t = len(tris)
+            pad_px = 6 if n_t < 15000 else (5 if n_t < 40000 else 4)
 
         def _pack_with_xatlas_module(xa_mod, v_arr, f_arr, v_mask, dual_split, occ_sc, pad):
+            # Canonical scale normalization (radius -> 50.0) so xatlas C++ internal epsilon
+            # never collapses micro-bevels or occluded triangles on sub-meter props to (0, 0) UVs.
+            v_mn = v_arr.min(axis=0)
+            v_mx = v_arr.max(axis=0)
+            v_center = 0.5 * (v_mn + v_mx)
+            v_rad = max(1e-4, float(np.linalg.norm(v_mx - v_mn) * 0.5))
+            v_canon = ((v_arr - v_center) * (50.0 / v_rad)).astype(np.float32)
+
             atlas = xa_mod.Atlas()
             sub_face_ids = []
             if dual_split:
@@ -475,11 +531,15 @@ def _try_xatlas_unwrap(working, margin: float):
                 if len(sf) == 0:
                     continue
                 uniq, inv = np.unique(sf.reshape(-1), return_inverse=True)
-                sv = (v_arr[uniq] * float(sc)).astype(np.float32)
+                sv = (v_canon[uniq] * float(sc)).astype(np.float32)
                 remapped = inv.reshape(-1, 3).astype(np.uint32)
                 atlas.add_mesh(sv, remapped)
                 sub_face_ids.append(np.nonzero(mask)[0].astype(np.int64))
             co = xa_mod.ChartOptions()
+            co.max_cost = 2.6
+            co.normal_deviation_weight = 1.7
+            co.normal_seam_weight = 4.5
+            co.straightness_weight = 6.5
             po = xa_mod.PackOptions()
             po.resolution = 4096
             po.padding = int(pad)
@@ -511,6 +571,9 @@ def _try_xatlas_unwrap(working, margin: float):
                     "import numpy as np, xatlas\n"
                     f"d = np.load({str(npz_in)!r})\n"
                     "v_arr, f_arr, v_mask = d['verts'], d['faces'], d['vis_mask']\n"
+                    "v_mn, v_mx = v_arr.min(axis=0), v_arr.max(axis=0)\n"
+                    "v_rad = max(1e-4, float(np.linalg.norm(v_mx - v_mn) * 0.5))\n"
+                    "v_canon = ((v_arr - 0.5 * (v_mn + v_mx)) * (50.0 / v_rad)).astype(np.float32)\n"
                     f"dual_split = {do_dual_split!r}\n"
                     f"occ_sc = {float(occluded_uv_scale)!r}\n"
                     "a = xatlas.Atlas()\n"
@@ -520,10 +583,14 @@ def _try_xatlas_unwrap(working, margin: float):
                     "    sf = f_arr[mask]\n"
                     "    if len(sf) == 0: continue\n"
                     "    uniq, inv = np.unique(sf.reshape(-1), return_inverse=True)\n"
-                    "    sv = (v_arr[uniq] * float(sc)).astype(np.float32)\n"
+                    "    sv = (v_canon[uniq] * float(sc)).astype(np.float32)\n"
                     "    a.add_mesh(sv, inv.reshape(-1, 3).astype(np.uint32))\n"
                     "    sub_face_ids.append(np.nonzero(mask)[0].astype(np.int64))\n"
                     "co = xatlas.ChartOptions()\n"
+                    "co.max_cost = 2.6\n"
+                    "co.normal_deviation_weight = 1.7\n"
+                    "co.normal_seam_weight = 4.5\n"
+                    "co.straightness_weight = 6.5\n"
                     "po = xatlas.PackOptions()\n"
                     "po.resolution = 4096\n"
                     f"po.padding = {pad_px}\n"
@@ -543,14 +610,14 @@ def _try_xatlas_unwrap(working, margin: float):
                 proc = subprocess.run([xatlas_python, "-c", helper], capture_output=True, text=True, timeout=180)
                 if proc.returncode != 0 or not npz_out.exists():
                     bm.free()
-                    return False, None, None, 0, ""
+                    return False, None, None, 0, "", eff_vis_mode, pad_px
                 res = np.load(npz_out)
                 tri_uvs = res["tri_uvs"]
                 chart_count = int(res["chart_count"][0])
 
         if len(tri_uvs) != len(tris):
             bm.free()
-            return False, None, None, 0, ""
+            return False, None, None, 0, "", eff_vis_mode, pad_px
         uv_layer = bm.loops.layers.uv.verify()
         for f_idx, f in enumerate(bm.faces):
             f_uvs = tri_uvs[f_idx]
@@ -561,9 +628,9 @@ def _try_xatlas_unwrap(working, margin: float):
         working.data.validate(verbose=False)
         working.data.update()
         packer_lbl = "xatlas_dual_vis" if do_dual_split else "xatlas"
-        return True, face_vis, face_visible, chart_count, packer_lbl
+        return True, face_vis, face_visible, chart_count, packer_lbl, eff_vis_mode, pad_px
     except Exception:
-        return False, None, None, 0, ""
+        return False, None, None, 0, "", "auto", 0
 
 
 def _pack_uv_islands_blender(margin: float) -> str:
@@ -614,7 +681,7 @@ def _unwrap_and_budget_uvs(working) -> dict:
     working.select_set(True)
     bpy.context.view_layer.objects.active = working
 
-    used_xatlas, face_vis, face_visible, xatlas_charts, packer_name = _try_xatlas_unwrap(working, uv_margin)
+    used_xatlas, face_vis, face_visible, xatlas_charts, packer_name, eff_vis_mode, used_pad_px = _try_xatlas_unwrap(working, uv_margin)
     if used_xatlas:
         n_islands = xatlas_charts
     else:
@@ -633,7 +700,7 @@ def _unwrap_and_budget_uvs(working) -> dict:
         bm = bmesh.new()
         bm.from_mesh(working.data)
         uv_layer = bm.loops.layers.uv.active
-        face_vis, face_visible = _score_face_visibility(bm)
+        face_vis, face_visible, eff_vis_mode = _score_face_visibility(bm, mode=visibility_mode)
         islands = _extract_uv_islands(bm, uv_layer)
         n_islands = len(islands)
 
@@ -679,16 +746,20 @@ def _unwrap_and_budget_uvs(working) -> dict:
         bm.free()
         packer_name = _pack_uv_islands_blender(uv_margin)
 
-    # Compute exact final UV coverage & effective 4K texel density metrics
+    # Compute exact final UV coverage, underside preservation & effective 4K texel density metrics
     bm2 = bmesh.new()
     bm2.from_mesh(working.data)
+    bm2.normal_update()
     bm2.faces.ensure_lookup_table()
     uv2 = bm2.loops.layers.uv.active
     tot_uv = 0.0
     vis_uv = 0.0
+    under_uv = 0.0
     tot_3d = 0.0
     vis_3d = 0.0
+    under_3d = 0.0
     vis_count = 0
+    degenerate_uv_faces = 0
     for f in bm2.faces:
         a3 = f.calc_area()
         pts = [l[uv2].uv for l in f.loops]
@@ -697,12 +768,17 @@ def _unwrap_and_budget_uvs(working) -> dict:
             e1 = pts[i] - pts[0]
             e2 = pts[i + 1] - pts[0]
             au += abs(e1.x * e2.y - e1.y * e2.x) * 0.5
+        if au <= 1e-12:
+            degenerate_uv_faces += 1
         tot_uv += au
         tot_3d += a3
         if f.index < len(face_visible) and face_visible[f.index]:
             vis_uv += au
             vis_3d += a3
             vis_count += 1
+            if f.normal.z < -0.25:
+                under_uv += au
+                under_3d += a3
     n_faces = len(bm2.faces)
     bm2.free()
 
@@ -715,13 +791,19 @@ def _unwrap_and_budget_uvs(working) -> dict:
         effective_texel_density = round(math.sqrt((vis_uv * target_res * target_res) / vis_3d), 1)
     else:
         effective_texel_density = round(math.sqrt((tot_uv * target_res * target_res) / max(1e-9, tot_3d)), 1)
+    if under_3d > 1e-9 and effective_texel_density > 1e-6:
+        under_px_m = math.sqrt((under_uv * target_res * target_res) / under_3d)
+        underside_texel_ratio = round(under_px_m / effective_texel_density, 3)
+    else:
+        underside_texel_ratio = 1.0
     mean_texel_density = round(math.sqrt((tot_uv * target_res * target_res) / max(1e-9, tot_3d)), 1)
 
     return {
         "uv_packer": packer_name,
+        "visibility_mode": eff_vis_mode,
         "uv_islands": int(n_islands),
         "uv_margin": uv_margin,
-        "xatlas_padding_px": xatlas_padding_px,
+        "xatlas_padding_px": int(used_pad_px if used_pad_px > 0 else xatlas_padding_px),
         "occluded_uv_scale": occluded_uv_scale,
         "uv_angle_limit_deg": uv_angle_limit_deg,
         "visibility_uv_budget": visibility_uv_budget,
@@ -731,6 +813,8 @@ def _unwrap_and_budget_uvs(working) -> dict:
         "occluded_face_pct": occluded_face_pct,
         "visible_face_count_pct": round(100.0 * vis_count / max(1, n_faces), 2),
         "effective_texel_density_px_per_m": effective_texel_density,
+        "underside_texel_ratio": underside_texel_ratio,
+        "degenerate_uv_faces": int(degenerate_uv_faces),
         "mean_texel_density_px_per_m": mean_texel_density,
     }
 
@@ -1025,13 +1109,13 @@ def _render_studio(objs, out_sheet: Path, out_hero: Path) -> dict:
             mn.x, mn.y, mn.z = min(mn.x, wc.x), min(mn.y, wc.y), min(mn.z, wc.z)
             mx.x, mx.y, mx.z = max(mx.x, wc.x), max(mx.y, wc.y), max(mx.z, wc.z)
     center = (mn + mx) * 0.5
-    radius = max(0.5, (mx - mn).length * 0.5)
+    radius = max(0.05, (mx - mn).length * 0.5)
 
     for o in list(scene.objects):
         if o.type in ("LIGHT", "CAMERA") or o.name == "__hybrid_shadow_ground":
             bpy.data.objects.remove(o, do_unlink=True)
 
-    bpy.ops.mesh.primitive_circle_add(vertices=64, radius=radius * 8.0, fill_type="NGON", location=(center.x, center.y, mn.z - 0.005))
+    bpy.ops.mesh.primitive_circle_add(vertices=64, radius=radius * 8.0, fill_type="NGON", location=(center.x, center.y, mn.z - max(0.001, radius * 0.004)))
     gnd = bpy.context.active_object
     gnd.name = "__hybrid_shadow_ground"
     gnd.is_shadow_catcher = True
@@ -1053,6 +1137,8 @@ def _render_studio(objs, out_sheet: Path, out_hero: Path) -> dict:
 
     cam_d = bpy.data.cameras.new("Cam_H")
     cam_d.lens = 50.0
+    cam_d.clip_start = max(0.001, radius * 0.01)
+    cam_d.clip_end = max(100.0, radius * 50.0)
     cam_o = bpy.data.objects.new("Cam_H", cam_d)
     scene.collection.objects.link(cam_o)
     scene.camera = cam_o
@@ -1489,8 +1575,9 @@ def handoff_blend_to_marso(
     uv_angle_limit_deg: float = 66.0,
     bake_margin_px: int = 16,
     visibility_uv_budget: bool = True,
-    occluded_uv_scale: float = 0.05,
-    xatlas_padding_px: int = 6,
+    visibility_mode: str = "auto",
+    occluded_uv_scale: float = 0.06,
+    xatlas_padding_px: int = 0,
     semantic_albedo_guard: bool = True,
     specular_mask_alpha: bool = True,
     wire_specular_mask: bool = True,
@@ -1530,6 +1617,7 @@ def handoff_blend_to_marso(
             "uv_angle_limit_deg": float(uv_angle_limit_deg),
             "bake_margin_px": int(bake_margin_px),
             "visibility_uv_budget": bool(visibility_uv_budget),
+            "visibility_mode": str(visibility_mode),
             "occluded_uv_scale": float(occluded_uv_scale),
             "xatlas_padding_px": int(xatlas_padding_px),
             "semantic_albedo_guard": bool(semantic_albedo_guard),

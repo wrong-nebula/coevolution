@@ -632,3 +632,74 @@ def test_gtr_mesh_dual_split_xatlas_generalization_unseen_geometries(tmp_path: P
             f"{scene_name}: expected higher effective density, got {res_dual['effective_texel_density_px_per_m']} vs {res_unif['effective_texel_density_px_per_m']}"
         )
         assert res_dual["preflight_mesh_validity"]["non_manifold_edges"] == 0
+
+
+@pytest.mark.skipif(not HAS_BLENDER, reason="Blender binary not installed")
+def test_universal_visibility_auto_detection_full_sphere_and_overhang(tmp_path: Path):
+    """Verify automatic full_sphere vs ground_overhang visibility detection preserves undersides on 360 props & overhangs."""
+    from marso_handoff import handoff_blend_to_marso
+
+    # 1. Handheld 360° prop (no large flat base footprint) -> auto-detects full_sphere with ~1.0x underside density
+    with BlenderManifoldBackend() as bk:
+        bk.build_scene(
+            materials={
+                "steel": {"rgba": [0.14, 0.15, 0.16, 1.0], "metallic": 0.85, "roughness": 0.35},
+                "polymer": {"rgba": [0.42, 0.36, 0.27, 1.0], "metallic": 0.0, "roughness": 0.72},
+            },
+            parts=[
+                {"id": "receiver", "shape": "beveled_box", "extents": [0.36, 0.055, 0.095], "center": [0.0, 0.0, 0.12], "material": "steel"},
+                {"id": "barrel_shroud", "shape": "beveled_box", "extents": [0.32, 0.046, 0.052], "center": [0.32, 0.0, 0.13], "material": "polymer"},
+                {"id": "grip", "shape": "beveled_box", "extents": [0.042, 0.032, 0.11], "center": [-0.11, 0.0, 0.03], "material": "polymer"},
+                {"id": "mag", "shape": "beveled_box", "extents": [0.062, 0.028, 0.13], "center": [0.05, 0.0, 0.02], "material": "polymer"},
+                # Internal bolt/core hidden inside receiver
+                {"id": "internal_bolt", "shape": "beveled_box", "extents": [0.22, 0.025, 0.04], "center": [0.0, 0.0, 0.12], "material": "steel"},
+            ],
+        )
+        prop_blend = tmp_path / "handheld_prop.blend"
+        bk.save_snapshot(prop_blend)
+
+    res_prop = handoff_blend_to_marso(
+        prop_blend,
+        tmp_path / "prop_handoff",
+        prompt="test handheld prop full sphere",
+        atlas_size=128,
+        visibility_uv_budget=True,
+        visibility_mode="auto",
+        specular_mask_alpha=False,
+        dry_run=True,
+    )
+    assert res_prop["visibility_mode"] == "full_sphere"
+    assert res_prop["underside_texel_ratio"] >= 0.90
+    assert res_prop["visible_uv_coverage_pct"] >= 45.0
+    assert res_prop["degenerate_uv_faces"] == 0
+    assert res_prop["preflight_mesh_validity"]["non_manifold_edges"] == 0
+
+    # 2. Grounded bridge with elevated soffit overhang -> auto-detects ground_overhang & keeps arch soffit at ~1.0x
+    with BlenderManifoldBackend() as bk:
+        bk.build_scene(
+            materials={"stone": {"rgba": [0.64, 0.61, 0.56, 1.0], "roughness": 0.86}},
+            parts=[
+                {"id": "pier_l", "shape": "beveled_box", "extents": [1.2, 2.2, 1.8], "center": [-1.8, 0.0, 0.9], "material": "stone"},
+                {"id": "pier_r", "shape": "beveled_box", "extents": [1.2, 2.2, 1.8], "center": [1.8, 0.0, 0.9], "material": "stone"},
+                {"id": "bridge_deck", "shape": "beveled_box", "extents": [4.8, 2.2, 0.45], "center": [0.0, 0.0, 1.95], "material": "stone"},
+                {"id": "pier_core_l", "shape": "beveled_box", "extents": [0.7, 1.4, 1.2], "center": [-1.8, 0.0, 0.8], "material": "stone"},
+            ],
+        )
+        bridge_blend = tmp_path / "grounded_bridge.blend"
+        bk.save_snapshot(bridge_blend)
+
+    res_bridge = handoff_blend_to_marso(
+        bridge_blend,
+        tmp_path / "bridge_handoff",
+        prompt="test grounded bridge overhang",
+        atlas_size=128,
+        visibility_uv_budget=True,
+        visibility_mode="auto",
+        specular_mask_alpha=False,
+        dry_run=True,
+    )
+    assert res_bridge["visibility_mode"] == "ground_overhang"
+    assert res_bridge["underside_texel_ratio"] >= 0.90
+    assert res_bridge["visible_uv_coverage_pct"] >= 45.0
+    assert res_bridge["degenerate_uv_faces"] == 0
+    assert res_bridge["preflight_mesh_validity"]["non_manifold_edges"] == 0
