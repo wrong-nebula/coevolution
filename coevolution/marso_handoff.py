@@ -331,7 +331,15 @@ def _try_xatlas_unwrap(working, margin: float) -> bool:
     try:
         bm = bmesh.new()
         bm.from_mesh(working.data)
+        bmesh.ops.dissolve_degenerate(bm, dist=1e-5, edges=bm.edges[:])
         bmesh.ops.triangulate(bm, faces=bm.faces[:])
+        bad_faces = [f for f in bm.faces if f.calc_area() < 1e-8 or f.normal.length < 0.5]
+        if bad_faces:
+            bmesh.ops.delete(bm, geom=bad_faces, context="FACES")
+        loose_verts = [v for v in bm.verts if not v.link_faces]
+        if loose_verts:
+            bmesh.ops.delete(bm, geom=loose_verts, context="VERTS")
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
         bm.verts.ensure_lookup_table()
         bm.faces.ensure_lookup_table()
         verts = np.array([[v.co.x, v.co.y, v.co.z] for v in bm.verts], dtype=np.float32)
@@ -393,6 +401,7 @@ def _try_xatlas_unwrap(working, margin: float) -> bool:
                 loop[uv_layer].uv = (float(u_val), float(v_val))
         bm.to_mesh(working.data)
         bm.free()
+        working.data.validate(verbose=False)
         working.data.update()
         return True
     except Exception:
