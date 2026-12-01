@@ -456,6 +456,7 @@ def test_gtr_mesh_visibility_uv_budget_and_specular_mask_dry_run(tmp_path: Path)
         prompt="test visibility budgeted uv",
         atlas_size=256,
         visibility_uv_budget=True,
+        cull_interior_faces=False,
         specular_mask_alpha=True,
         dry_run=True,
     )
@@ -572,6 +573,147 @@ def test_universal_semantic_albedo_drift_guard():
     assert float((spot.max(axis=-1) - spot.min(axis=-1)).mean()) < 0.08
     edge = out2[92:95, 70:120]
     assert float(edge.mean()) > 0.44
+
+    # Bidirectional Mode 3 (bleached saturated crimson livery -> pale pink/white) & Mode 4b (crushed black blotch on bright aluminum)
+    sem3 = np.zeros((128, 128, 3), dtype=np.float32)
+    mar3 = np.zeros((128, 128, 3), dtype=np.float32)
+    # Left half: Saturated crimson livery stripe (0.83, 0.31, 0.29 sRGB) washed out to pale pinkish-white (0.84, 0.78, 0.77)
+    sem3[:, :64] = [0.83, 0.31, 0.29]
+    mar3[:, :64] = np.clip(np.array([0.84, 0.78, 0.77], dtype=np.float32) + rng.normal(0.0, 0.02, (128, 64, 1)), 0.0, 1.0)
+    # Right half: Bright brushed aluminum skidplate (0.83, 0.84, 0.85 sRGB) with a big crushed-black oval blotch (0.10, 0.10, 0.10)
+    sem3[:, 64:] = [0.83, 0.84, 0.85]
+    mar3[:, 64:] = np.clip(np.array([0.82, 0.83, 0.84], dtype=np.float32) + rng.normal(0.0, 0.015, (128, 64, 1)), 0.0, 1.0)
+    mar3[32:96, 76:116] = 0.10
+
+    out3, stats3 = apply_semantic_albedo_guard(sem3, mar3)
+    assert stats3["collapsed_color_pct"] > 40.0
+    assert stats3["neutral_blotch_pct"] > 10.0
+    # Crimson livery chroma restored (R - B > 0.35)
+    red_out = out3[:, :64]
+    assert float((red_out[..., 0] - red_out[..., 2]).mean()) > 0.35
+    # Crushed black blotch on aluminum restored to bright metal (> 0.62)
+    alu_blotch = out3[40:88, 84:108]
+    assert float(alu_blotch.mean()) > 0.62
+
+
+def test_universal_semantic_pbr_drift_guard():
+    """Verify Semantic Metallic & Roughness Drift Guard fixes all 4 cross-class drifts while preserving HF micro-detail."""
+    import numpy as np
+    from marso_handoff import apply_semantic_pbr_guard
+
+    rng = np.random.default_rng(7)
+    sem_m = np.zeros((128, 128), dtype=np.float32)
+    sem_r = np.zeros((128, 128), dtype=np.float32)
+    mar_m = np.zeros((256, 256), dtype=np.float32)
+    mar_r = np.zeros((256, 256), dtype=np.float32)
+
+    # Q1 (TL): Matte black rubber tire (M=0.0, R=0.88) drifted metallic (0.72) & wet glossy (0.25) + micro-noise
+    sem_m[:64, :64] = 0.0
+    sem_r[:64, :64] = 0.88
+    hf_q1 = rng.normal(0.0, 0.03, (128, 128)).astype(np.float32)
+    mar_m[:128, :128] = np.clip(0.72 + hf_q1, 0.0, 1.0)
+    mar_r[:128, :128] = np.clip(0.25 + hf_q1, 0.0, 1.0)
+
+    # Q2 (TR): Polished chrome/alloy wheel (M=0.95, R=0.16) collapsed to chalky dielectric (M=0.15, R=0.82)
+    sem_m[:64, 64:] = 0.95
+    sem_r[:64, 64:] = 0.16
+    hf_q2 = rng.normal(0.0, 0.025, (128, 128)).astype(np.float32)
+    mar_m[:128, 128:] = np.clip(0.15 + hf_q2, 0.0, 1.0)
+    mar_r[:128, 128:] = np.clip(0.82 + hf_q2, 0.0, 1.0)
+
+    # Q3 (BL): Well-matched satin anodized aluminum (M=0.85, R=0.38) -> must stay untouched!
+    sem_m[64:, :64] = 0.85
+    sem_r[64:, :64] = 0.38
+    mar_m[128:, :128] = np.clip(0.82 + rng.normal(0.0, 0.02, (128, 128)), 0.0, 1.0)
+    mar_r[128:, :128] = np.clip(0.42 + rng.normal(0.0, 0.02, (128, 128)), 0.0, 1.0)
+
+    # Q4 (BR): Well-matched matte polymer (M=0.02, R=0.78) -> must stay untouched!
+    sem_m[64:, 64:] = 0.02
+    sem_r[64:, 64:] = 0.78
+    mar_m[128:, 128:] = np.clip(0.05 + rng.normal(0.0, 0.01, (128, 128)), 0.0, 1.0)
+    mar_r[128:, 128:] = np.clip(0.75 + rng.normal(0.0, 0.02, (128, 128)), 0.0, 1.0)
+
+    out_m, out_r, stats = apply_semantic_pbr_guard(sem_m, sem_r, mar_m, mar_r)
+    assert out_m.shape == mar_m.shape and out_r.shape == mar_r.shape
+    assert stats["metal_bleed_pct"] > 20.0
+    assert stats["metal_collapse_pct"] > 20.0
+    assert stats["matte_gloss_drift_pct"] > 20.0
+    assert stats["gloss_chalk_drift_pct"] > 20.0
+
+    # Q1 rubber: metallic crushed (< 0.18) and matte roughness restored (> 0.72)
+    assert float(out_m[:128, :128].mean()) < 0.18
+    assert float(out_r[:128, :128].mean()) > 0.72
+    # Q2 chrome: metallic restored (> 0.76) and glossy roughness restored (< 0.30)
+    assert float(out_m[:128, 128:].mean()) > 0.76
+    assert float(out_r[:128, 128:].mean()) < 0.30
+    # Q3 & Q4 well-matched zones untouched (< 0.002 drift)
+    assert float(np.abs(out_m[128:, :128] - mar_m[128:, :128]).mean()) < 0.002
+    assert float(np.abs(out_r[128:, :128] - mar_r[128:, :128]).mean()) < 0.002
+    assert float(np.abs(out_m[128:, 128:] - mar_m[128:, 128:]).mean()) < 0.002
+    assert float(np.abs(out_r[128:, 128:] - mar_r[128:, 128:]).mean()) < 0.002
+
+
+@pytest.mark.skipif(not HAS_BLENDER, reason="Blender binary not installed")
+def test_strictly_interior_face_culling_preserves_crevices_and_packs_pbr(tmp_path: Path):
+    """Verify backface-enclosure culling deletes buried internal solids, preserves open crevices, and packs M/R/C/w RGBA."""
+    import numpy as np
+    from PIL import Image
+    from marso_handoff import handoff_blend_to_marso
+
+    with BlenderManifoldBackend() as bk:
+        bk.build_scene(
+            materials={
+                "rubber": {"rgba": [0.12, 0.12, 0.13, 1.0], "metallic": 0.0, "roughness": 0.90},
+                "chrome": {"rgba": [0.85, 0.86, 0.88, 1.0], "metallic": 0.96, "roughness": 0.15},
+            },
+            parts=[
+                # Outer solid with a buried inner core completely enclosed inside it
+                {"id": "outer_body", "shape": "beveled_box", "extents": [2.2, 2.2, 1.8], "center": [0.0, 0.0, 0.9], "material": "rubber"},
+                {"id": "buried_core", "shape": "beveled_box", "extents": [1.4, 1.4, 1.2], "center": [0.0, 0.0, 0.9], "material": "rubber"},
+                # Open recessed U-channel alcove on top (exterior air cavity -> must NOT be culled!)
+                {"id": "alcove_l", "shape": "beveled_box", "extents": [0.3, 1.2, 0.6], "center": [-0.55, 0.0, 2.1], "material": "chrome"},
+                {"id": "alcove_r", "shape": "beveled_box", "extents": [0.3, 1.2, 0.6], "center": [0.55, 0.0, 2.1], "material": "chrome"},
+                {"id": "alcove_back", "shape": "beveled_box", "extents": [0.8, 0.25, 0.6], "center": [0.0, 0.47, 2.1], "material": "chrome"},
+            ],
+        )
+        snap = tmp_path / "cull_pbr_scene.blend"
+        bk.save_snapshot(snap)
+
+    res_no_cull = handoff_blend_to_marso(
+        snap,
+        tmp_path / "no_cull",
+        prompt="no cull",
+        atlas_size=256,
+        visibility_uv_budget=True,
+        cull_interior_faces=False,
+        specular_mask_alpha=True,
+        dry_run=True,
+    )
+    res_cull = handoff_blend_to_marso(
+        snap,
+        tmp_path / "with_cull",
+        prompt="with cull",
+        atlas_size=256,
+        visibility_uv_budget=True,
+        cull_interior_faces=True,
+        specular_mask_alpha=True,
+        dry_run=True,
+    )
+
+    assert res_no_cull["culled_interior_faces"] == 0
+    assert res_cull["culled_interior_faces"] > 0
+    assert res_cull["culled_interior_area_pct"] > 10.0
+    assert res_cull["working_polys"] < res_no_cull["working_polys"]
+    assert res_cull["visible_uv_coverage_pct"] >= res_no_cull["visible_uv_coverage_pct"] - 1.0
+    assert res_cull["degenerate_uv_faces"] == 0
+
+    # Verify RGBA packing: R=Metallic (~0.96 chrome, ~0.0 rubber), G=Roughness (~0.90 rubber, ~0.15 chrome), A=w(x)
+    arr = np.asarray(Image.open(res_cull["specular_mask_png"])).astype(np.float32) / 255.0
+    valid = arr[:, :, 3] > 0.002
+    assert float(arr[:, :, 0][valid].max()) > 0.85   # chrome metallic in R
+    assert float(arr[:, :, 0][valid].min()) < 0.08   # rubber dielectric in R
+    assert float(arr[:, :, 1][valid].max()) > 0.80   # rubber roughness in G
+    assert float(arr[:, :, 1][valid].min()) < 0.25   # chrome roughness in G
 
 
 @pytest.mark.skipif(not HAS_BLENDER, reason="Blender binary not installed")

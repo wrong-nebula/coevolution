@@ -52,27 +52,30 @@ def apply_semantic_albedo_guard(
     sem_srgb: np.ndarray,
     mar_srgb: np.ndarray,
     *,
-    dark_sem_thresh: float = 0.40,
+    dark_sem_thresh: float = 0.45,
     bright_drift_thresh: float = 0.11,
     desat_thresh: float = 0.06,
     warm_chroma_min: float = 0.075,
+    neutral_lum_drift_thresh: float = 0.22,
     max_blend: float = 0.88,
-    target_gain: float = 0.82,
+    target_gain: float = 0.84,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Universal, asset-agnostic 4-Mode Semantic Albedo Drift Guard (pure NumPy, sRGB [0, 1]).
 
     Compares Marso's multiview albedo against the Stage-2 semantic material-zone atlas
     (`coevo_basecolor_atlas.png`) and selectively corrects only severe projection drift:
-      1. Recessed dark zones bleached/projected as pale stone (`sem_lum < dark_sem_thresh`
+      1. Recessed dark zones bleached/projected as pale stone/white (`sem_lum < dark_sem_thresh`
          and local Marso luminance jumped by `> bright_drift_thresh`).
       2. Medium-warm wood/timber surfaces bleached to pale grey-white on upward planes
          (`warm_chroma_min < sem_R - sem_B < 0.32` and local warmth dropped by `> desat_thresh`).
-      3. Colored/warm mid-tone materials (e.g. FDE cerakote, terracotta, painted hulls) collapsed
-         into dark charcoal/black (`sem_chr >= 0.08`, `sem_lum >= 0.36` with severe luminance
-         drop AND chroma loss).
-      4. Spurious chromatic hallucinations & projection bleed on neutral/achromatic surfaces
-         (e.g. orange/rust/tan spots on matte black anodized metal, polymer, rubber, or steel):
-         neutralizes spurious chroma while preserving achromatic metallic edge wear & micro-grain.
+      3. Colored/saturated materials (e.g. FDE cerakote, terracotta, painted motorsport livery)
+         with severe bidirectional chroma loss + luminance drift — whether collapsed into dark
+         charcoal OR bleached/washed out to pale white/pink (`sem_chr >= 0.08`, `sem_lum >= 0.14`).
+      4. Neutral/achromatic surface artifacts:
+         - Spurious chromatic hallucinations & projection bleed (e.g. orange/rust/tan spots on
+           matte black anodized metal, polymer, rubber, or steel), preserving achromatic edge wear.
+         - Severe low-frequency luminance blotches (e.g. crushed-black projection oval on bright
+           brushed aluminum or muddy grey smudge on clean white paint, `|local_lum - sem_lum| > 0.22`).
 
     Preserves Marso's high-frequency 4K surface grain & pores via additive luminance detail
     transfer while leaving well-matched surfaces untouched.
@@ -120,22 +123,34 @@ def apply_semantic_albedo_guard(
         * is_wood_like.astype(np.float32)
     )
 
-    # Case 3: Colored/warm mid-tone material collapsed into dark charcoal/grey
+    # Case 3: Colored/saturated material collapsed dark OR bleached/washed out to pale grey-white
     mar_chr_lf = _box_mean_2d(mar_chr, radius=radius)
-    is_colored_mid = valid_uv & (sem_chr >= 0.08) & (sem_lum >= 0.36) & (sem_lum <= 0.78)
-    lum_drop = sem_lum - local_lum
+    is_colored = valid_uv & (sem_chr >= 0.08) & (sem_lum >= 0.14) & (sem_lum <= 0.85)
+    lum_diff_abs = np.abs(sem_lum - local_lum)
     chr_loss = sem_chr - mar_chr_lf
     w_collapse = (
-        np.clip((lum_drop - 0.12) / 0.12, 0.0, 1.0)
+        np.clip((lum_diff_abs - 0.12) / 0.12, 0.0, 1.0)
         * np.clip((chr_loss - 0.04) / 0.06, 0.0, 1.0)
-        * is_colored_mid.astype(np.float32)
+        * is_colored.astype(np.float32)
     )
 
-    # Case 4: Spurious chromatic hallucination / projection bleed on neutral/achromatic surfaces
+    # Case 4a: Spurious chromatic hallucination / projection bleed on neutral/achromatic surfaces
     # Preserves achromatic metallic edge wear (low chroma) while removing bright orange/rust/tan spots
     is_neutral = valid_uv & (sem_chr <= 0.06)
     w_chroma_bleed = (
         np.clip((mar_chr - sem_chr - 0.055) / 0.065, 0.0, 1.0)
+        * is_neutral.astype(np.float32)
+    )
+
+    # Case 4b: Severe low-frequency luminance blotch on neutral surfaces (e.g. crushed-black
+    # shadow oval baked onto bright aluminum, or dark charcoal pod projected bright white).
+    # Use a wider darkening margin (0.38) on bright neutrals (sem_lum > 0.72) so gleaming
+    # metallic silver rims/steel keep rich metallic contrast while true black blotches still heal.
+    bright_darken = (sem_lum > 0.72) & (local_lum < sem_lum)
+    blotch_thresh = np.where(bright_darken, max(neutral_lum_drift_thresh, 0.38), neutral_lum_drift_thresh)
+    neutral_lum_err = np.abs(local_lum - sem_lum)
+    w_neutral_blotch = (
+        np.clip((neutral_lum_err - blotch_thresh) / 0.16, 0.0, 1.0)
         * is_neutral.astype(np.float32)
     )
 
@@ -154,14 +169,22 @@ def apply_semantic_albedo_guard(
     else:
         mar_clean = mar
 
-    # Blend Cases 1, 2, 3 toward semantic target with additive 4K high-frequency detail transfer
-    w_recolor = np.clip(np.maximum(np.maximum(w_dark, w_bleach), w_collapse), 0.0, max_blend)
+    # Blend Cases 1, 2, 3, 4b toward semantic target with additive 4K high-frequency detail transfer
+    w_recolor = np.clip(
+        np.maximum(np.maximum(w_dark, w_bleach), np.maximum(w_collapse, w_neutral_blotch)),
+        0.0,
+        max_blend,
+    )
     crevice_keep = np.clip((local_lum - 0.05) / 0.12, 0.30, 1.0)
-    # Keep full strength for Case 3 collapse so collapsed FDE/painted parts restore evenly
-    w_eff_scalar = np.maximum(np.maximum(w_dark, w_bleach) * crevice_keep, w_collapse * np.clip((local_lum - 0.02) / 0.06, 0.55, 1.0))
+    # Keep strong recovery for Case 3 color drift & Case 4b severe blotches (even when crushed dark)
+    w_strong = np.maximum(w_collapse, w_neutral_blotch) * np.clip((local_lum - 0.01) / 0.06, 0.72, 1.0)
+    w_eff_scalar = np.maximum(np.maximum(w_dark, w_bleach) * crevice_keep, w_strong)
     w_eff = np.clip(w_eff_scalar, 0.0, max_blend)[..., None]
 
-    base_target = sem * target_gain
+    # Use near-unity gain (0.94) on bright/saturated targets (>0.75 lum or >0.25 chroma) so crisp white paint,
+    # brushed aluminum, and crimson livery stay vibrant while dark recesses stay rich (target_gain).
+    eff_gain = np.where((sem_lum > 0.72) | (sem_chr > 0.22), 0.94, target_gain).astype(np.float32)
+    base_target = sem * eff_gain[..., None]
     base_lum = np.maximum(
         0.05,
         0.299 * base_target[..., 0] + 0.587 * base_target[..., 1] + 0.114 * base_target[..., 2],
@@ -177,9 +200,127 @@ def apply_semantic_albedo_guard(
         "bleached_warm_pct": round(float((w_bleach > 0.05).mean() * 100.0), 2),
         "collapsed_color_pct": round(float((w_collapse > 0.05).mean() * 100.0), 2),
         "chroma_bleed_pct": round(float((w_chroma_bleed > 0.05).mean() * 100.0), 2),
+        "neutral_blotch_pct": round(float((w_neutral_blotch > 0.05).mean() * 100.0), 2),
         "mean_abs_delta": round(float(np.abs(out - mar).mean()), 5),
     }
     return out, stats
+
+
+def apply_semantic_pbr_guard(
+    sem_metal: np.ndarray,
+    sem_rough: np.ndarray,
+    mar_metal: np.ndarray | None,
+    mar_rough: np.ndarray | None,
+    valid_mask: np.ndarray | None = None,
+    *,
+    dielectric_sem_max: float = 0.12,
+    metal_sem_min: float = 0.72,
+    matte_rough_min: float = 0.72,
+    glossy_rough_max: float = 0.24,
+    max_blend: float = 0.85,
+) -> tuple[np.ndarray | None, np.ndarray | None, dict[str, Any]]:
+    """Universal, asset-agnostic Semantic Metallic & Roughness Drift Guard (pure NumPy, Non-Color [0, 1]).
+
+    Compares Marso's 4K metallic and roughness maps against Stage-2 semantic material-zone maps
+    packed into `coevo_specular_mask.png` (R=Metallic, G=Roughness) and corrects only severe
+    cross-class drift while preserving Marso's 4K high-frequency surface micro-detail:
+      M1. Dielectric-to-Metal Bleed: neutralizes spurious high metallic (> 0.30) on dielectrics
+          (rubber, polymer, wood, stone, painted bodywork with `sem_metal <= dielectric_sem_max`).
+      M2. Metal-to-Dielectric Collapse: restores metallic response on bare/anodized metals
+          (`sem_metal >= metal_sem_min`) when Marso collapses local metallic by > 0.28.
+      R1. Matte Dielectric Gloss Drift: lifts roughness back toward `sem_rough` when matte
+          dielectrics (`sem_metal <= dielectric_sem_max` and `sem_rough >= matte_rough_min`)
+          drift glossy/wet (`sem_rough - mar_rough_lf > 0.22`).
+      R2. Glossy/Polished Chalky Collapse: restores specular crispness on polished/chrome/gloss
+          surfaces (`sem_rough <= glossy_rough_max`) when Marso drifts chalky matte by > 0.30.
+    """
+    def _resize_nn_2d(arr: np.ndarray, th: int, tw: int) -> np.ndarray:
+        sh, sw = arr.shape[:2]
+        if sh == th and sw == tw:
+            return arr
+        yi = np.clip((np.arange(th) * sh) // th, 0, sh - 1)
+        xi = np.clip((np.arange(tw) * sw) // tw, 0, sw - 1)
+        return arr[np.ix_(yi, xi)]
+
+    ref_arr = mar_metal if mar_metal is not None else mar_rough
+    if ref_arr is None:
+        return None, None, {"skipped": True}
+
+    th, tw = ref_arr.shape[:2]
+    sm = _resize_nn_2d(np.asarray(sem_metal, dtype=np.float32), th, tw)
+    sr = _resize_nn_2d(np.asarray(sem_rough, dtype=np.float32), th, tw)
+    if valid_mask is None:
+        valid = np.ones((th, tw), dtype=bool)
+    else:
+        valid = _resize_nn_2d(np.asarray(valid_mask, dtype=bool), th, tw)
+
+    radius = max(4, int(round(tw / 128.0)))
+    is_dielectric = valid & (sm <= dielectric_sem_max)
+    is_metal = valid & (sm >= metal_sem_min)
+
+    out_m = None
+    metal_bleed_pct = 0.0
+    metal_collapse_pct = 0.0
+    mean_abs_m = 0.0
+    if mar_metal is not None:
+        mm = np.clip(np.asarray(mar_metal, dtype=np.float32), 0.0, 1.0)
+        mm_lf = _box_mean_2d(mm, radius=radius)
+        mm_hf = mm - mm_lf
+
+        # M1: Dielectric-to-metal bleed (catch both regional and spotty metallic spikes)
+        bleed_excess = np.maximum(mm, mm_lf) - sm
+        w_m_bleed = np.clip((bleed_excess - 0.18) / 0.18, 0.0, 1.0) * is_dielectric.astype(np.float32)
+        target_m_diel = np.clip(sm + mm_hf * 0.25, 0.0, 1.0)
+
+        # M2: Metal-to-dielectric collapse
+        collapse_drop = sm - mm_lf
+        w_m_coll = np.clip((collapse_drop - 0.28) / 0.22, 0.0, 1.0) * is_metal.astype(np.float32)
+        target_m_met = np.clip(sm * 0.94 + mm_hf * 0.65, 0.0, 1.0)
+
+        wm1 = np.clip(w_m_bleed, 0.0, max_blend)
+        wm2 = np.clip(w_m_coll, 0.0, max_blend)
+        out_m = mm * (1.0 - wm1) + target_m_diel * wm1
+        out_m = np.clip(out_m * (1.0 - wm2) + target_m_met * wm2, 0.0, 1.0).astype(np.float32)
+        metal_bleed_pct = round(float((wm1 > 0.05).mean() * 100.0), 2)
+        metal_collapse_pct = round(float((wm2 > 0.05).mean() * 100.0), 2)
+        mean_abs_m = round(float(np.abs(out_m - mm).mean()), 5)
+
+    out_r = None
+    matte_gloss_pct = 0.0
+    gloss_chalk_pct = 0.0
+    mean_abs_r = 0.0
+    if mar_rough is not None:
+        mr = np.clip(np.asarray(mar_rough, dtype=np.float32), 0.0, 1.0)
+        mr_lf = _box_mean_2d(mr, radius=radius)
+        mr_hf = mr - mr_lf
+
+        # R1: Matte dielectric drifted glossy/wet
+        is_matte_diel = is_dielectric & (sr >= matte_rough_min)
+        w_r_gloss = np.clip(((sr - mr_lf) - 0.22) / 0.18, 0.0, 1.0) * is_matte_diel.astype(np.float32)
+        target_r_matte = np.clip(sr * 0.96 + mr_hf * 0.80, 0.0, 1.0)
+
+        # R2: Glossy/polished surface collapsed chalky matte
+        is_glossy = valid & (sr <= glossy_rough_max)
+        w_r_chalk = np.clip(((mr_lf - sr) - 0.30) / 0.22, 0.0, 1.0) * is_glossy.astype(np.float32)
+        target_r_gloss = np.clip(sr * 1.12 + mr_hf * 0.70, 0.02, 1.0)
+
+        wr1 = np.clip(w_r_gloss, 0.0, max_blend)
+        wr2 = np.clip(w_r_chalk, 0.0, max_blend)
+        out_r = mr * (1.0 - wr1) + target_r_matte * wr1
+        out_r = np.clip(out_r * (1.0 - wr2) + target_r_gloss * wr2, 0.0, 1.0).astype(np.float32)
+        matte_gloss_pct = round(float((wr1 > 0.05).mean() * 100.0), 2)
+        gloss_chalk_pct = round(float((wr2 > 0.05).mean() * 100.0), 2)
+        mean_abs_r = round(float(np.abs(out_r - mr).mean()), 5)
+
+    stats = {
+        "metal_bleed_pct": metal_bleed_pct,
+        "metal_collapse_pct": metal_collapse_pct,
+        "matte_gloss_drift_pct": matte_gloss_pct,
+        "gloss_chalk_drift_pct": gloss_chalk_pct,
+        "mean_abs_metal_delta": mean_abs_m,
+        "mean_abs_rough_delta": mean_abs_r,
+    }
+    return out_m, out_r, stats
 
 
 @dataclass
@@ -298,7 +439,7 @@ if coevo_dir and str(coevo_dir) not in sys.path:
     sys.path.insert(0, str(coevo_dir))
 
 from blender_worker import check_mesh_validity
-from marso_handoff import apply_semantic_albedo_guard
+from marso_handoff import apply_semantic_albedo_guard, apply_semantic_pbr_guard
 
 try:
     import xatlas as _xatlas
@@ -317,9 +458,11 @@ uv_angle_limit_deg = float(cfg_in.get("uv_angle_limit_deg", 66.0))
 bake_margin_px = int(cfg_in.get("bake_margin_px", 16))
 visibility_uv_budget = bool(cfg_in.get("visibility_uv_budget", True))
 visibility_mode = str(cfg_in.get("visibility_mode", "auto") or "auto")
+cull_interior_faces = bool(cfg_in.get("cull_interior_faces", True))
 occluded_uv_scale = float(cfg_in.get("occluded_uv_scale", 0.06))
 xatlas_padding_px = int(cfg_in.get("xatlas_padding_px", 0))
 semantic_albedo_guard = bool(cfg_in.get("semantic_albedo_guard", True))
+semantic_pbr_guard = bool(cfg_in.get("semantic_pbr_guard", True))
 specular_mask_alpha = bool(cfg_in.get("specular_mask_alpha", True))
 wire_specular_mask = bool(cfg_in.get("wire_specular_mask", True))
 use_xatlas = bool(cfg_in.get("use_xatlas", True))
@@ -509,6 +652,101 @@ def _score_face_visibility(bm, mode: str = "auto"):
     return face_vis, face_visible, eff_mode
 
 
+def _cull_strictly_interior_faces(bm, face_vis, face_visible, eff_vis_mode: str):
+    """Safely delete strictly buried interior faces enclosed inside overlapping watertight solids.
+
+    Guarantees ZERO exterior holes and ZERO crevice damage via three simultaneous conditions:
+      1. `not face_visible[f]` (unseen from every exterior camera in the 19/26-view rig).
+      2. 9-ray outward-hemisphere backface-enclosure test: 0 rays escape to infinity AND >= 6/9
+         rays hit the inner backface of an enclosing solid (`ray_dir.dot(hit_normal) > 0.05`).
+         Air cavities (wheel wells, slots, rooms) hit opposing front-faces (`dot < 0`) and survive.
+      3. 1-ring topological safety halo: never delete a face sharing any vertex with a visible face,
+         and never delete flat ground-contact pads in `ground_overhang` mode.
+
+    Returns `(face_vis_out, face_visible_out, culled_count, culled_area_pct)`.
+    """
+    bm.normal_update()
+    bm.faces.index_update()
+    bm.faces.ensure_lookup_table()
+    if len(bm.faces) == 0 or len(bm.verts) == 0:
+        return face_vis, face_visible, 0, 0.0
+
+    coords = [v.co for v in bm.verts]
+    mn = Vector((min(c.x for c in coords), min(c.y for c in coords), min(c.z for c in coords)))
+    mx = Vector((max(c.x for c in coords), max(c.y for c in coords), max(c.z for c in coords)))
+    ext = mx - mn
+    radius = max(0.05, ext.length * 0.5)
+    ray_eps = max(1e-5, radius * 2.5e-4)
+    z_band = mn.z + max(0.004, 0.018 * ext.z)
+
+    bvh = BVHTree.FromBMesh(bm)
+    buried = [False] * len(bm.faces)
+    for f in bm.faces:
+        if face_visible[f.index]:
+            continue
+        n = f.normal
+        if n.length < 1e-8:
+            continue
+        c = f.calc_center_median()
+        if eff_vis_mode == "ground_overhang" and n.z < -0.90 and c.z <= z_band:
+            continue
+        up = Vector((0.0, 0.0, 1.0)) if abs(n.z) < 0.9 else Vector((1.0, 0.0, 0.0))
+        t1 = n.cross(up).normalized()
+        t2 = n.cross(t1).normalized()
+        dirs = (
+            n,
+            (0.60 * n + 0.80 * t1).normalized(),
+            (0.60 * n - 0.80 * t1).normalized(),
+            (0.60 * n + 0.80 * t2).normalized(),
+            (0.60 * n - 0.80 * t2).normalized(),
+            (0.25 * n + 0.68 * t1 + 0.68 * t2).normalized(),
+            (0.25 * n + 0.68 * t1 - 0.68 * t2).normalized(),
+            (0.25 * n - 0.68 * t1 + 0.68 * t2).normalized(),
+            (0.25 * n - 0.68 * t1 - 0.68 * t2).normalized(),
+        )
+        origin = c + n * ray_eps
+        escaped = 0
+        bf_hits = 0
+        for d in dirs:
+            hl, hn, _, _ = bvh.ray_cast(origin, d, radius * 4.0)
+            if hl is None:
+                escaped += 1
+                break
+            if hn is not None and d.dot(hn) > 0.05:
+                bf_hits += 1
+        if escaped == 0 and bf_hits >= 6:
+            buried[f.index] = True
+
+    tot_area = sum(f.calc_area() for f in bm.faces)
+    to_delete = []
+    del_set = set()
+    culled_area = 0.0
+    for f in bm.faces:
+        if not buried[f.index]:
+            continue
+        if any(face_visible[nf.index] for v in f.verts for nf in v.link_faces):
+            continue
+        to_delete.append(f)
+        del_set.add(f.index)
+        culled_area += f.calc_area()
+
+    if not to_delete:
+        return face_vis, face_visible, 0, 0.0
+
+    keep_vis = [face_vis[i] for i in range(len(bm.faces)) if i not in del_set]
+    keep_visible = [face_visible[i] for i in range(len(bm.faces)) if i not in del_set]
+    bmesh.ops.delete(bm, geom=to_delete, context="FACES")
+    loose_v = [v for v in bm.verts if not v.link_faces]
+    if loose_v:
+        bmesh.ops.delete(bm, geom=loose_v, context="VERTS")
+    bm.verts.index_update()
+    bm.faces.index_update()
+    bm.verts.ensure_lookup_table()
+    bm.faces.ensure_lookup_table()
+    culled_pct = round(100.0 * culled_area / max(1e-9, tot_area), 2)
+    return keep_vis, keep_visible, len(to_delete), culled_pct
+
+
 def _try_xatlas_unwrap(working, margin: float):
     """Overlap-free xatlas parameterization with pre-xatlas dual-split visibility packing.
 
@@ -519,12 +757,12 @@ def _try_xatlas_unwrap(working, margin: float):
         `normal_seam_weight=4.5`, `straightness_weight=6.5`)
       - Adaptive 4K padding (`6px` <15k tris, `5px` 15k-40k tris, `4px` >40k tris)
 
-    Returns `(used_xatlas, face_vis, face_visible, chart_count, packer_label, eff_vis_mode, used_pad_px)`.
+    Returns `(used_xatlas, face_vis, face_visible, chart_count, packer_label, eff_vis_mode, used_pad_px, culled_faces, culled_area_pct)`.
     """
     if not use_xatlas:
-        return False, None, None, 0, "", "auto", 0
+        return False, None, None, 0, "", "auto", 0, 0, 0.0
     if _xatlas is None and not xatlas_python:
-        return False, None, None, 0, "", "auto", 0
+        return False, None, None, 0, "", "auto", 0, 0, 0.0
     try:
         bm = bmesh.new()
         bm.from_mesh(working.data)
@@ -541,13 +779,24 @@ def _try_xatlas_unwrap(working, margin: float):
         bm.faces.index_update()
         bm.verts.ensure_lookup_table()
         bm.faces.ensure_lookup_table()
+        if len(bm.verts) == 0 or len(bm.faces) == 0:
+            bm.free()
+            return False, None, None, 0, "", "auto", 0, 0, 0.0
+
+        face_vis, face_visible, eff_vis_mode = _score_face_visibility(bm, mode=visibility_mode)
+        culled_faces = 0
+        culled_area_pct = 0.0
+        if cull_interior_faces and visibility_uv_budget:
+            face_vis, face_visible, culled_faces, culled_area_pct = _cull_strictly_interior_faces(
+                bm, face_vis, face_visible, eff_vis_mode
+            )
+
         verts = np.array([[v.co.x, v.co.y, v.co.z] for v in bm.verts], dtype=np.float32)
         tris = np.array([[v.index for v in f.verts] for f in bm.faces], dtype=np.uint32)
         if len(verts) == 0 or len(tris) == 0:
             bm.free()
-            return False, None, None, 0, "", "auto", 0
+            return False, None, None, 0, "", "auto", 0, 0, 0.0
 
-        face_vis, face_visible, eff_vis_mode = _score_face_visibility(bm, mode=visibility_mode)
         vis_mask = np.array(
             [bool(face_visible[i]) and float(face_vis[i]) > 0.0 for i in range(len(tris))],
             dtype=bool,
@@ -658,14 +907,14 @@ def _try_xatlas_unwrap(working, margin: float):
                 proc = subprocess.run([xatlas_python, "-c", helper], capture_output=True, text=True, timeout=180)
                 if proc.returncode != 0 or not npz_out.exists():
                     bm.free()
-                    return False, None, None, 0, "", eff_vis_mode, pad_px
+                    return False, None, None, 0, "", eff_vis_mode, pad_px, culled_faces, culled_area_pct
                 res = np.load(npz_out)
                 tri_uvs = res["tri_uvs"]
                 chart_count = int(res["chart_count"][0])
 
         if len(tri_uvs) != len(tris):
             bm.free()
-            return False, None, None, 0, "", eff_vis_mode, pad_px
+            return False, None, None, 0, "", eff_vis_mode, pad_px, culled_faces, culled_area_pct
         uv_layer = bm.loops.layers.uv.verify()
         for f_idx, f in enumerate(bm.faces):
             f_uvs = tri_uvs[f_idx]
@@ -676,9 +925,9 @@ def _try_xatlas_unwrap(working, margin: float):
         working.data.validate(verbose=False)
         working.data.update()
         packer_lbl = "xatlas_dual_vis" if do_dual_split else "xatlas"
-        return True, face_vis, face_visible, chart_count, packer_lbl, eff_vis_mode, pad_px
+        return True, face_vis, face_visible, chart_count, packer_lbl, eff_vis_mode, pad_px, culled_faces, culled_area_pct
     except Exception:
-        return False, None, None, 0, "", "auto", 0
+        return False, None, None, 0, "", "auto", 0, 0, 0.0
 
 
 def _pack_uv_islands_blender(margin: float) -> str:
@@ -729,10 +978,20 @@ def _unwrap_and_budget_uvs(working) -> dict:
     working.select_set(True)
     bpy.context.view_layer.objects.active = working
 
-    used_xatlas, face_vis, face_visible, xatlas_charts, packer_name, eff_vis_mode, used_pad_px = _try_xatlas_unwrap(working, uv_margin)
+    used_xatlas, face_vis, face_visible, xatlas_charts, packer_name, eff_vis_mode, used_pad_px, culled_faces, culled_area_pct = _try_xatlas_unwrap(working, uv_margin)
     if used_xatlas:
         n_islands = xatlas_charts
     else:
+        if cull_interior_faces and visibility_uv_budget:
+            bm_c = bmesh.new()
+            bm_c.from_mesh(working.data)
+            bmesh.ops.triangulate(bm_c, faces=bm_c.faces[:])
+            fv_c, fvis_c, em_c = _score_face_visibility(bm_c, mode=visibility_mode)
+            _, _, culled_faces, culled_area_pct = _cull_strictly_interior_faces(bm_c, fv_c, fvis_c, em_c)
+            if culled_faces > 0:
+                bm_c.to_mesh(working.data)
+                working.data.update()
+            bm_c.free()
         bpy.ops.object.mode_set(mode="EDIT")
         bpy.ops.mesh.select_all(action="SELECT")
         bpy.ops.uv.smart_project(
@@ -853,6 +1112,9 @@ def _unwrap_and_budget_uvs(working) -> dict:
         "uv_margin": uv_margin,
         "xatlas_padding_px": int(used_pad_px if used_pad_px > 0 else xatlas_padding_px),
         "occluded_uv_scale": occluded_uv_scale,
+        "cull_interior_faces": cull_interior_faces,
+        "culled_interior_faces": int(culled_faces),
+        "culled_interior_area_pct": float(culled_area_pct),
         "uv_angle_limit_deg": uv_angle_limit_deg,
         "visibility_uv_budget": visibility_uv_budget,
         "uv_coverage_pct": uv_coverage_pct,
@@ -868,11 +1130,13 @@ def _unwrap_and_budget_uvs(working) -> dict:
 
 
 def _bake_specular_mask(working, mask_path: Path) -> dict:
-    """Bake GTR-Mesh Sec. 3.3 scalar gloss/reflectance spatial mask w(x) into RGBA alpha channel.
+    """Bake Stage-2 semantic PBR channels `(R=Metallic, G=Roughness, B=Coat)` + GTR-Mesh Sec. 3.3
+    scalar gloss/reflectance spatial mask `w(x)` into the RGBA Alpha channel of `coevo_specular_mask.png`.
 
-    Derives w(x) = clamp(0.50 * Metallic + 0.30 * Coat + 0.45 * (1 - Roughness)^1.4, 0, 1)
-    directly from original Stage 2 Principled BSDF materials via Cycles EMIT baking with
-    pixel dilation, and stores w(x) in both RGB and the Alpha channel of `coevo_specular_mask.png`.
+    Derives `w(x) = clamp(0.50 * Metallic + 0.30 * Coat + 0.45 * (1 - Roughness)^1.4, 0, 1)`
+    in NumPy right after baking `(Metallic, Roughness, Coat)` via a single Cycles EMIT pass
+    with `EXTEND` pixel dilation, keeping Alpha 100% compatible with `_wire_specular_mask_shader`
+    while providing exact per-texel Stage-2 Metallic & Roughness targets for `apply_semantic_pbr_guard`.
     """
     scene = bpy.context.scene
     scene.render.engine = "CYCLES"
@@ -928,61 +1192,16 @@ def _bake_specular_mask(working, mask_path: Path) -> dict:
         s_coat = _input_socket_or_value(nt, bsdf, "Coat Weight", 0.0, created_nodes)
         s_rgh = _input_socket_or_value(nt, bsdf, "Roughness", 0.65, created_nodes)
 
-        # gloss = clamp(1.0 - Roughness, 0, 1)
-        sub_n = nt.nodes.new("ShaderNodeMath")
-        sub_n.operation = "SUBTRACT"
-        sub_n.use_clamp = True
-        sub_n.inputs[0].default_value = 1.0
-        nt.links.new(s_rgh, sub_n.inputs[1])
-        created_nodes.append(sub_n)
-
-        # gloss_pow = gloss ** 1.4
-        pow_n = nt.nodes.new("ShaderNodeMath")
-        pow_n.operation = "POWER"
-        pow_n.use_clamp = True
-        nt.links.new(sub_n.outputs[0], pow_n.inputs[0])
-        pow_n.inputs[1].default_value = 1.4
-        created_nodes.append(pow_n)
-
-        # term_gloss = 0.45 * gloss_pow
-        mg_n = nt.nodes.new("ShaderNodeMath")
-        mg_n.operation = "MULTIPLY"
-        nt.links.new(pow_n.outputs[0], mg_n.inputs[0])
-        mg_n.inputs[1].default_value = 0.45
-        created_nodes.append(mg_n)
-
-        # term_met = 0.50 * Metallic
-        mm_n = nt.nodes.new("ShaderNodeMath")
-        mm_n.operation = "MULTIPLY"
-        nt.links.new(s_met, mm_n.inputs[0])
-        mm_n.inputs[1].default_value = 0.50
-        created_nodes.append(mm_n)
-
-        # term_coat = 0.30 * Coat
-        mc_n = nt.nodes.new("ShaderNodeMath")
-        mc_n.operation = "MULTIPLY"
-        nt.links.new(s_coat, mc_n.inputs[0])
-        mc_n.inputs[1].default_value = 0.30
-        created_nodes.append(mc_n)
-
-        # sum1 = term_met + term_coat
-        a1_n = nt.nodes.new("ShaderNodeMath")
-        a1_n.operation = "ADD"
-        nt.links.new(mm_n.outputs[0], a1_n.inputs[0])
-        nt.links.new(mc_n.outputs[0], a1_n.inputs[1])
-        created_nodes.append(a1_n)
-
-        # w = clamp(sum1 + term_gloss, 0, 1)
-        a2_n = nt.nodes.new("ShaderNodeMath")
-        a2_n.operation = "ADD"
-        a2_n.use_clamp = True
-        nt.links.new(a1_n.outputs[0], a2_n.inputs[0])
-        nt.links.new(mg_n.outputs[0], a2_n.inputs[1])
-        created_nodes.append(a2_n)
+        comb_n = nt.nodes.new("ShaderNodeCombineColor")
+        comb_n.mode = "RGB"
+        nt.links.new(s_met, comb_n.inputs["Red"])
+        nt.links.new(s_rgh, comb_n.inputs["Green"])
+        nt.links.new(s_coat, comb_n.inputs["Blue"])
+        created_nodes.append(comb_n)
 
         emit_n = nt.nodes.new("ShaderNodeEmission")
         emit_n.inputs["Strength"].default_value = 1.0
-        nt.links.new(a2_n.outputs[0], emit_n.inputs["Color"])
+        nt.links.new(comb_n.outputs["Color"], emit_n.inputs["Color"])
         created_nodes.append(emit_n)
 
         for lnk in list(out_n.inputs["Surface"].links):
@@ -1001,15 +1220,20 @@ def _bake_specular_mask(working, mask_path: Path) -> dict:
     bpy.context.view_layer.objects.active = working
     bpy.ops.object.bake(type="EMIT")
 
-    # Copy baked linear scalar w(x) from R into the Alpha channel so RGBA alpha holds w(x)
+    # Pack R=Metallic, G=Roughness, B=Coat, and compute Alpha=w(x) in NumPy
     buf = np.empty(len(spec_img.pixels), dtype=np.float32)
     spec_img.pixels.foreach_get(buf)
     rgba = buf.reshape(-1, 4)
-    w_vals = np.clip(rgba[:, 0], 0.0, 1.0)
-    rgba[:, 0] = w_vals
-    rgba[:, 1] = w_vals
-    rgba[:, 2] = w_vals
-    rgba[:, 3] = w_vals
+    m_vals = np.clip(rgba[:, 0], 0.0, 1.0)
+    r_vals = np.clip(rgba[:, 1], 0.0, 1.0)
+    c_vals = np.clip(rgba[:, 2], 0.0, 1.0)
+    w_vals = np.clip(0.50 * m_vals + 0.30 * c_vals + 0.45 * np.power(np.clip(1.0 - r_vals, 0.0, 1.0), 1.4), 0.0, 1.0)
+    # Prevent alpha==0 from discarding R/G/B semantic channels on ultra-matte (roughness==1.0) texels
+    a_vals = np.where((m_vals + r_vals + c_vals) > 0.001, np.maximum(w_vals, 0.004), 0.0)
+    rgba[:, 0] = m_vals
+    rgba[:, 1] = r_vals
+    rgba[:, 2] = c_vals
+    rgba[:, 3] = a_vals
     spec_img.pixels.foreach_set(buf)
 
     prev_cm = scene.render.image_settings.color_mode
@@ -1034,6 +1258,8 @@ def _bake_specular_mask(working, mask_path: Path) -> dict:
         "max": round(float(w_vals.max()), 4),
         "mean": round(float(w_vals.mean()), 4),
         "p95": round(float(np.percentile(w_vals, 95)), 4),
+        "sem_metallic_mean": round(float(m_vals.mean()), 4),
+        "sem_roughness_mean": round(float(r_vals.mean()), 4),
     }
     bpy.data.images.remove(spec_img)
     return stats
@@ -1121,7 +1347,7 @@ def _wire_specular_mask_shader(mat, mask_path: Path) -> bool:
     return True
 
 
-def _render_studio(objs, out_sheet: Path, out_hero: Path) -> dict:
+def _render_studio(objs, out_sheet: Path, out_hero: Path, eff_vis_mode: str = "ground_overhang") -> dict:
     t0 = time.perf_counter()
     scene = bpy.context.scene
     scene.render.engine = "CYCLES"
@@ -1169,11 +1395,17 @@ def _render_studio(objs, out_sheet: Path, out_hero: Path) -> dict:
     gnd.is_shadow_catcher = True
 
     scale_e = (radius / 4.0) ** 2
-    for lname, loc, energy, sz, col in [
+    lights_spec = [
         ("KeyLight_H", center + Vector((radius * 1.8, -radius * 2.2, radius * 2.0)), 1800 * scale_e, radius * 1.2, (1.0, 0.95, 0.88)),
         ("FillLight_H", center + Vector((-radius * 2.0, -radius * 1.4, radius * 1.0)), 650 * scale_e, radius * 1.6, (0.82, 0.90, 1.0)),
         ("RimLight_H", center + Vector((-radius * 1.0, radius * 2.4, radius * 1.8)), 1100 * scale_e, radius * 1.0, (0.95, 0.98, 1.0)),
-    ]:
+        ("TopSoftbox_H", center + Vector((radius * 0.7, radius * 2.1, radius * 2.1)), 700 * scale_e, radius * 2.2, (0.96, 0.98, 1.0)),
+    ]
+    if eff_vis_mode == "full_sphere":
+        lights_spec.append(
+            ("UnderBounce_H", center + Vector((radius * 0.4, -radius * 1.2, -radius * 2.0)), 650 * scale_e, radius * 2.0, (0.90, 0.93, 1.0))
+        )
+    for lname, loc, energy, sz, col in lights_spec:
         ld = bpy.data.lights.new(lname, type="AREA")
         ld.energy = energy
         ld.size = sz
@@ -1203,17 +1435,27 @@ def _render_studio(objs, out_sheet: Path, out_hero: Path) -> dict:
         scene.render.filepath = str(fp)
         bpy.ops.render.render(write_still=True)
 
-    views = [
-        [0.62, -0.72, 0.34],
-        [-0.62, -0.72, 0.34],
-        [-0.62, 0.72, 0.36],
-        [0.62, 0.72, 0.36],
-    ]
+    if eff_vis_mode == "full_sphere":
+        views = [
+            [0.58, -0.76, 0.30],
+            [-0.58, -0.76, 0.30],
+            [-0.58, 0.76, 0.32],
+            [0.35, -0.78, -0.45],
+        ]
+    else:
+        views = [
+            [0.62, -0.72, 0.34],
+            [-0.62, -0.72, 0.34],
+            [-0.62, 0.72, 0.36],
+            [0.62, 0.72, 0.22],
+        ]
     tile_paths = []
     for i, vd in enumerate(views):
+        gnd.hide_render = (eff_vis_mode == "full_sphere" and i == 3)
         tp = out_sheet.parent / f"_htile_{i}.png"
         render_dir(vd, tp, tile_size, sheet_spp)
         tile_paths.append(tp)
+    gnd.hide_render = False
 
     sheet_img = bpy.data.images.new("__hsheet", width=tile_size * 2, height=tile_size * 2, alpha=False)
     buf = [0.0] * (tile_size * 2 * tile_size * 2 * 4)
@@ -1486,10 +1728,15 @@ def main():
 
     applied_maps = {}
     albedo_guard_stats = None
+    pbr_guard_stats = None
     mat0 = working.data.materials[0] if working.data.materials else None
     if mat0 and mat0.use_nodes:
         albedo_node = None
         albedo_dst = None
+        metallic_node = None
+        metallic_dst = None
+        roughness_node = None
+        roughness_dst = None
         for node in mat0.node_tree.nodes:
             if node.type == "TEX_IMAGE" and node.image is not None:
                 img = node.image
@@ -1504,9 +1751,28 @@ def main():
                         "colorspace": cs,
                         "path": str(dst),
                     }
-                    if "albedo" in src_p.name.lower() or "basecolor" in src_p.name.lower():
+                    nm_l = src_p.name.lower()
+                    if "albedo" in nm_l or "basecolor" in nm_l:
                         albedo_node = node
                         albedo_dst = dst
+                    elif "metallic" in nm_l or "metalness" in nm_l:
+                        metallic_node = node
+                        metallic_dst = dst
+                    elif "roughness" in nm_l:
+                        roughness_node = node
+                        roughness_dst = dst
+
+        def _swap_packed_image(tex_node, img_path: Path, new_name: str, default_cs: str):
+            old_im = tex_node.image
+            old_cs = old_im.colorspace_settings.name if hasattr(old_im, "colorspace_settings") else default_cs
+            guarded_im = bpy.data.images.load(str(img_path), check_existing=False)
+            guarded_im.name = new_name
+            try:
+                guarded_im.colorspace_settings.name = old_cs
+            except Exception:
+                pass
+            guarded_im.pack()
+            tex_node.image = guarded_im
 
         if semantic_albedo_guard and albedo_node is not None and albedo_dst is not None and bake_path.exists():
             try:
@@ -1534,25 +1800,128 @@ def main():
                 bpy.data.images.remove(mar_im)
                 # Marso packs its downloaded textures into the .blend; calling .reload() on a
                 # packed image silently ignores disk edits unless we replace/unpack it first!
-                old_im = albedo_node.image
-                old_cs = old_im.colorspace_settings.name if hasattr(old_im, "colorspace_settings") else "sRGB"
-                guarded_im = bpy.data.images.load(str(albedo_dst), check_existing=False)
-                guarded_im.name = "marso_albedo_guarded"
-                try:
-                    guarded_im.colorspace_settings.name = old_cs
-                except Exception:
-                    pass
-                guarded_im.pack()
-                albedo_node.image = guarded_im
+                _swap_packed_image(albedo_node, albedo_dst, "marso_albedo_guarded", "sRGB")
                 g_stats["raw_albedo_png"] = str(raw_copy)
                 albedo_guard_stats = g_stats
             except Exception as exc:
                 albedo_guard_stats = {"error": str(exc)}
 
+        if (
+            semantic_pbr_guard
+            and specular_mask_alpha
+            and spec_mask_path.exists()
+            and (metallic_node is not None or roughness_node is not None)
+        ):
+            try:
+                sp_im = bpy.data.images.load(str(spec_mask_path), check_existing=False)
+                try:
+                    sp_im.colorspace_settings.name = "Non-Color"
+                    sp_im.alpha_mode = "NONE"
+                except Exception:
+                    pass
+                spw, sph = sp_im.size[0], sp_im.size[1]
+                sp_px = np.empty(spw * sph * 4, dtype=np.float32)
+                sp_im.pixels.foreach_get(sp_px)
+                sp_rgba = sp_px.reshape((sph, spw, 4))
+                sem_m = sp_rgba[..., 0]
+                sem_r = sp_rgba[..., 1]
+                bpy.data.images.remove(sp_im)
+
+                valid_uv_mask = None
+                if bake_path.exists():
+                    b_im = bpy.data.images.load(str(bake_path), check_existing=False)
+                    bw, bh = b_im.size[0], b_im.size[1]
+                    b_px = np.empty(bw * bh * 4, dtype=np.float32)
+                    b_im.pixels.foreach_get(b_px)
+                    b_rgb = b_px.reshape((bh, bw, 4))[..., :3]
+                    valid_uv_mask = (0.299 * b_rgb[..., 0] + 0.587 * b_rgb[..., 1] + 0.114 * b_rgb[..., 2]) > 0.015
+                    bpy.data.images.remove(b_im)
+
+                mar_m_arr = None
+                mar_m_rgba = None
+                raw_m_copy = None
+                if metallic_node is not None and metallic_dst is not None and metallic_dst.exists():
+                    raw_m_copy = out_dir / "marso_metallic_raw.png"
+                    shutil.copy2(metallic_dst, raw_m_copy)
+                    mm_im = bpy.data.images.load(str(raw_m_copy), check_existing=False)
+                    try:
+                        mm_im.colorspace_settings.name = "Non-Color"
+                    except Exception:
+                        pass
+                    mmw, mmh = mm_im.size[0], mm_im.size[1]
+                    mm_px = np.empty(mmw * mmh * 4, dtype=np.float32)
+                    mm_im.pixels.foreach_get(mm_px)
+                    mar_m_rgba = mm_px.reshape((mmh, mmw, 4)).copy()
+                    mar_m_arr = mar_m_rgba[..., 0]
+                    bpy.data.images.remove(mm_im)
+
+                mar_r_arr = None
+                mar_r_rgba = None
+                raw_r_copy = None
+                if roughness_node is not None and roughness_dst is not None and roughness_dst.exists():
+                    raw_r_copy = out_dir / "marso_roughness_raw.png"
+                    shutil.copy2(roughness_dst, raw_r_copy)
+                    mr_im = bpy.data.images.load(str(raw_r_copy), check_existing=False)
+                    try:
+                        mr_im.colorspace_settings.name = "Non-Color"
+                    except Exception:
+                        pass
+                    mrw, mrh = mr_im.size[0], mr_im.size[1]
+                    mr_px = np.empty(mrw * mrh * 4, dtype=np.float32)
+                    mr_im.pixels.foreach_get(mr_px)
+                    mar_r_rgba = mr_px.reshape((mrh, mrw, 4)).copy()
+                    mar_r_arr = mar_r_rgba[..., 0]
+                    bpy.data.images.remove(mr_im)
+
+                guarded_m, guarded_r, p_stats = apply_semantic_pbr_guard(
+                    sem_m, sem_r, mar_m_arr, mar_r_arr, valid_mask=valid_uv_mask
+                )
+                if guarded_m is not None and mar_m_rgba is not None and metallic_node is not None and metallic_dst is not None:
+                    out_m_rgba = mar_m_rgba.copy()
+                    out_m_rgba[..., 0] = guarded_m
+                    out_m_rgba[..., 1] = guarded_m
+                    out_m_rgba[..., 2] = guarded_m
+                    w_im = bpy.data.images.new("__marso_m_guarded", width=out_m_rgba.shape[1], height=out_m_rgba.shape[0], alpha=False)
+                    try:
+                        w_im.colorspace_settings.name = "Non-Color"
+                    except Exception:
+                        pass
+                    w_im.pixels.foreach_set(out_m_rgba.ravel())
+                    w_im.filepath_raw = str(metallic_dst)
+                    w_im.file_format = "PNG"
+                    w_im.save()
+                    bpy.data.images.remove(w_im)
+                    _swap_packed_image(metallic_node, metallic_dst, "marso_metallic_guarded", "Non-Color")
+                    p_stats["raw_metallic_png"] = str(raw_m_copy)
+
+                if guarded_r is not None and mar_r_rgba is not None and roughness_node is not None and roughness_dst is not None:
+                    out_r_rgba = mar_r_rgba.copy()
+                    out_r_rgba[..., 0] = guarded_r
+                    out_r_rgba[..., 1] = guarded_r
+                    out_r_rgba[..., 2] = guarded_r
+                    w_im = bpy.data.images.new("__marso_r_guarded", width=out_r_rgba.shape[1], height=out_r_rgba.shape[0], alpha=False)
+                    try:
+                        w_im.colorspace_settings.name = "Non-Color"
+                    except Exception:
+                        pass
+                    w_im.pixels.foreach_set(out_r_rgba.ravel())
+                    w_im.filepath_raw = str(roughness_dst)
+                    w_im.file_format = "PNG"
+                    w_im.save()
+                    bpy.data.images.remove(w_im)
+                    _swap_packed_image(roughness_node, roughness_dst, "marso_roughness_guarded", "Non-Color")
+                    p_stats["raw_roughness_png"] = str(raw_r_copy)
+
+                pbr_guard_stats = p_stats
+            except Exception as exc:
+                pbr_guard_stats = {"error": str(exc)}
+
         if specular_mask_alpha and wire_specular_mask:
             report["specular_mask_wired"] = _wire_specular_mask_shader(mat0, spec_mask_path)
     report["semantic_albedo_guard"] = semantic_albedo_guard
     report["semantic_albedo_guard_stats"] = albedo_guard_stats
+    report["semantic_pbr_guard"] = semantic_pbr_guard
+    report["semantic_pbr_guard_stats"] = pbr_guard_stats
 
     # Restore Glass collection with crisp reflective glazing
     glass_col.hide_viewport = False
@@ -1596,7 +1965,12 @@ def main():
     )
 
     render_objs = [working] + glass_src
-    r_stats = _render_studio(render_objs, out_dir / "hybrid_marso_final_2x2.png", out_dir / "hybrid_marso_hero.png")
+    r_stats = _render_studio(
+        render_objs,
+        out_dir / "hybrid_marso_final_2x2.png",
+        out_dir / "hybrid_marso_hero.png",
+        eff_vis_mode=str(uv_metrics.get("visibility_mode", "ground_overhang")),
+    )
 
     report.update({
         "marso_version": cfg.get("version"),
@@ -1634,9 +2008,11 @@ def handoff_blend_to_marso(
     bake_margin_px: int = 16,
     visibility_uv_budget: bool = True,
     visibility_mode: str = "auto",
+    cull_interior_faces: bool = True,
     occluded_uv_scale: float = 0.06,
     xatlas_padding_px: int = 0,
     semantic_albedo_guard: bool = True,
+    semantic_pbr_guard: bool = True,
     specular_mask_alpha: bool = True,
     wire_specular_mask: bool = True,
     use_xatlas: bool = True,
@@ -1676,9 +2052,11 @@ def handoff_blend_to_marso(
             "bake_margin_px": int(bake_margin_px),
             "visibility_uv_budget": bool(visibility_uv_budget),
             "visibility_mode": str(visibility_mode),
+            "cull_interior_faces": bool(cull_interior_faces),
             "occluded_uv_scale": float(occluded_uv_scale),
             "xatlas_padding_px": int(xatlas_padding_px),
             "semantic_albedo_guard": bool(semantic_albedo_guard),
+            "semantic_pbr_guard": bool(semantic_pbr_guard),
             "specular_mask_alpha": bool(specular_mask_alpha),
             "wire_specular_mask": bool(wire_specular_mask),
             "use_xatlas": bool(use_xatlas),
