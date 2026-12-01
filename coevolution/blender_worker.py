@@ -32,6 +32,7 @@ import bpy
 import bmesh
 from mathutils import Euler, Matrix, Vector
 from mathutils.bvhtree import BVHTree
+from mathutils.geometry import tessellate_polygon
 
 _WORKER_DIR = str(Path(__file__).resolve().parent)
 if _WORKER_DIR not in sys.path:
@@ -146,6 +147,66 @@ def _create_beveled_box(name: str, spec: dict[str, Any], mat) -> bpy.types.Objec
         bev = obj.modifiers.new("Bevel", "BEVEL")
         bev.width = bevel
         bev.segments = max(1, segments)
+        bev.limit_method = "ANGLE"
+        bev.angle_limit = math.radians(30.0)
+    _shade_smooth_weighted(obj)
+    _assign_mat(obj, mat)
+    return obj
+
+
+def _create_gable_prism(name: str, spec: dict[str, Any], mat) -> bpy.types.Object:
+    """Watertight triangular gable-wall prism aligned flush underneath pitched roof slopes.
+
+    `extents`: [thickness, span, peak_height] when `ridge_axis='x'` (gable wall sits in Y-Z plane,
+    base along Y of width `span`, ridge peaking at +Z/2), or [span, thickness, peak_height] when
+    `ridge_axis='y'`. `center` is the geometric midpoint of the bounding box (`z_base = center.z - h/2`,
+    `z_peak = center.z + h/2`).
+    """
+    ext = spec.get("extents") or spec.get("size") or [0.2, 2.4, 0.9]
+    ridge_axis = str(spec.get("ridge_axis", "x")).lower()
+    bevel = float(spec.get("bevel", 0.008))
+    hx = float(ext[0]) * 0.5
+    hy = float(ext[1]) * 0.5
+    hz = float(ext[2]) * 0.5
+    bm = bmesh.new()
+    if ridge_axis == "y":
+        # Triangle in X-Z plane extruded along Y
+        v0 = bm.verts.new((-hx, -hy, -hz))
+        v1 = bm.verts.new((+hx, -hy, -hz))
+        v2 = bm.verts.new((0.0, -hy, +hz))
+        v3 = bm.verts.new((-hx, +hy, -hz))
+        v4 = bm.verts.new((+hx, +hy, -hz))
+        v5 = bm.verts.new((0.0, +hy, +hz))
+        bm.faces.new((v0, v1, v2))
+        bm.faces.new((v3, v5, v4))
+        bm.faces.new((v0, v3, v4, v1))
+        bm.faces.new((v0, v2, v5, v3))
+        bm.faces.new((v1, v4, v5, v2))
+    else:
+        # Triangle in Y-Z plane extruded along X (default: ridge runs along X)
+        v0 = bm.verts.new((-hx, -hy, -hz))
+        v1 = bm.verts.new((-hx, +hy, -hz))
+        v2 = bm.verts.new((-hx, 0.0, +hz))
+        v3 = bm.verts.new((+hx, -hy, -hz))
+        v4 = bm.verts.new((+hx, +hy, -hz))
+        v5 = bm.verts.new((+hx, 0.0, +hz))
+        bm.faces.new((v0, v2, v1))
+        bm.faces.new((v3, v4, v5))
+        bm.faces.new((v0, v1, v4, v3))
+        bm.faces.new((v0, v3, v5, v2))
+        bm.faces.new((v1, v2, v5, v4))
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    mesh = bpy.data.meshes.new(name)
+    bm.to_mesh(mesh)
+    bm.free()
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.collection.objects.link(obj)
+    obj.location = Vector(_loc(spec))
+    obj.rotation_euler = Euler(_rot_rad(spec), "XYZ")
+    if bevel > 0.0:
+        bev = obj.modifiers.new("Bevel", "BEVEL")
+        bev.width = min(bevel, min(hx, hy, hz) * 0.35)
+        bev.segments = 2
         bev.limit_method = "ANGLE"
         bev.angle_limit = math.radians(30.0)
     _shade_smooth_weighted(obj)
@@ -588,6 +649,8 @@ def _build_part_spec(spec: dict[str, Any], materials: dict[str, Any]) -> list[bp
             created_all.append(_create_fender_arch(pid, inst, mat))
         elif shape == "text_3d":
             created_all.append(_create_text_3d(pid, inst, mat))
+        elif shape in ("gable_prism", "gable_wall", "triangular_prism"):
+            created_all.append(_create_gable_prism(pid, inst, mat))
         elif shape in ("gn_preset", "preset"):
             created_all.append(build_preset_object(pid, inst, mat))
         else:
@@ -647,13 +710,251 @@ def _convert_all_to_mesh() -> list[bpy.types.Object]:
     return [o for o in bpy.context.scene.objects if o.type == "MESH"]
 
 
+def _poly2d_sat_overlap(p1: list[tuple[float, float]], p2: list[tuple[float, float]], eps: float = 1e-4) -> bool:
+    """Separating Axis Theorem strict interior overlap test for two convex 2D polygons."""
+    for poly in (p1, p2):
+        n = len(poly)
+        for i in range(n):
+            a = poly[i]
+            b = poly[(i + 1) % n]
+            ex, ey = b[0] - a[0], b[1] - a[1]
+            ln = math.hypot(ex, ey)
+            if ln < 1e-9:
+                continue
+            nx, ny = -ey / ln, ex / ln
+            min1 = min(v[0] * nx + v[1] * ny for v in p1)
+            max1 = max(v[0] * nx + v[1] * ny for v in p1)
+            min2 = min(v[0] * nx + v[1] * ny for v in p2)
+            max2 = max(v[0] * nx + v[1] * ny for v in p2)
+            if max1 <= min2 + eps or max2 <= min1 + eps:
+                return False
+    return True
+
+
+def _face_2d_convex_pieces(pts: list[tuple[float, float]]) -> list[list[tuple[float, float]]]:
+    """Return convex 2D polygon pieces for a projected face (tessellates >4-gon faces cleanly)."""
+    if len(pts) <= 3:
+        return [pts]
+    if len(pts) == 4:
+        # Check if quad is convex via consistent cross-product sign
+        signs = []
+        for i in range(4):
+            ax, ay = pts[i]
+            bx, by = pts[(i + 1) % 4]
+            cx, cy = pts[(i + 2) % 4]
+            cr = (bx - ax) * (cy - by) - (by - ay) * (cx - bx)
+            if abs(cr) > 1e-10:
+                signs.append(cr > 0.0)
+        if len(set(signs)) <= 1:
+            return [pts]
+    tris = tessellate_polygon([[Vector((p[0], p[1], 0.0)) for p in pts]])
+    return [[pts[i0], pts[i1], pts[i2]] for (i0, i1, i2) in tris]
+
+
+def _pieces_overlap_2d(
+    pieces_a: list[list[tuple[float, float]]],
+    pieces_b: list[list[tuple[float, float]]],
+    eps: float = 1e-4,
+) -> bool:
+    for pa in pieces_a:
+        for pb in pieces_b:
+            if _poly2d_sat_overlap(pa, pb, eps=eps):
+                return True
+    return False
+
+
+def _detect_coplanar_overlaps_from_faces(
+    face_records: list[tuple[int, int, Vector, Vector, list[Vector]]],
+    *,
+    skip_pairs: set[tuple[int, int]] | None = None,
+    eps: float = 1e-4,
+) -> list[tuple[int, int, int, int]]:
+    """Detect same-normal coplanar overlapping face pairs across a set of faces.
+
+    Each item in `face_records` is `(owner_id, face_id, normal, center, world_vert_coords)`.
+    Returns list of `(owner_a, face_a, owner_b, face_b)` overlapping coplanar pairs.
+    """
+    buckets: dict[tuple[float, float, float, float], list[tuple[int, int, list[Vector]]]] = {}
+    for owner_id, face_id, n, center, coords in face_records:
+        if n.length < 1e-8:
+            continue
+        d = n.dot(center)
+        key = (round(n.x, 2), round(n.y, 2), round(n.z, 2), round(d, 3))
+        buckets.setdefault(key, []).append((owner_id, face_id, coords))
+
+    overlaps: list[tuple[int, int, int, int]] = []
+    for key, flist in buckets.items():
+        if len(flist) < 2:
+            continue
+        n = Vector((key[0], key[1], key[2]))
+        if n.length < 1e-8:
+            continue
+        n.normalize()
+        ref = Vector((1.0, 0.0, 0.0)) if abs(n.x) < 0.9 else Vector((0.0, 1.0, 0.0))
+        u = n.cross(ref).normalized()
+        v = n.cross(u).normalized()
+        proj = []
+        for owner_id, face_id, coords in flist:
+            pts = [(co.dot(u), co.dot(v)) for co in coords]
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            proj.append((owner_id, face_id, pts, min(xs), max(xs), min(ys), max(ys), None))
+        proj.sort(key=lambda item: item[3])
+        m = len(proj)
+        pieces_cache: list[list[list[tuple[float, float]]] | None] = [None] * m
+        for a_idx in range(m):
+            oa, fa, pa, ax0, ax1, ay0, ay1, _ = proj[a_idx]
+            for b_idx in range(a_idx + 1, m):
+                ob, fb, pb, bx0, bx1, by0, by1, _ = proj[b_idx]
+                if bx0 >= ax1 - eps:
+                    break
+                if by1 <= ay0 + eps or ay1 <= by0 + eps:
+                    continue
+                if skip_pairs is not None and oa == ob:
+                    pair_f = (fa, fb) if fa < fb else (fb, fa)
+                    if pair_f in skip_pairs:
+                        continue
+                if pieces_cache[a_idx] is None:
+                    pieces_cache[a_idx] = _face_2d_convex_pieces(pa)
+                if pieces_cache[b_idx] is None:
+                    pieces_cache[b_idx] = _face_2d_convex_pieces(pb)
+                if _pieces_overlap_2d(pieces_cache[a_idx], pieces_cache[b_idx], eps=eps):  # type: ignore[arg-type]
+                    overlaps.append((oa, fa, ob, fb))
+    return overlaps
+
+
+def check_mesh_validity(
+    bm: bmesh.types.BMesh,
+    *,
+    bvh: BVHTree | None = None,
+    check_coplanar: bool = True,
+) -> dict[str, Any]:
+    """Deterministic GTR-Mesh App. E validity check on a BMesh.
+
+    Checks edge-manifoldness (watertightness), vertex-manifoldness (pinch vertices),
+    non-adjacent BVHTree triangle self-intersections, and same-normal coplanar overlaps.
+    """
+    t0 = time.perf_counter()
+    bm.normal_update()
+    bm.verts.ensure_lookup_table()
+    bm.edges.ensure_lookup_table()
+    bm.faces.ensure_lookup_table()
+
+    non_manifold_edges = sum(1 for e in bm.edges if not e.is_manifold)
+    non_manifold_verts = sum(1 for v in bm.verts if not v.is_manifold)
+
+    self_int_pairs: set[tuple[int, int]] = set()
+    if len(bm.faces) > 0:
+        tree = bvh if bvh is not None else BVHTree.FromBMesh(bm, epsilon=0.0)
+        for i, j in tree.overlap(tree):
+            if i >= j:
+                continue
+            fi = bm.faces[i]
+            fj = bm.faces[j]
+            if set(fi.verts) & set(fj.verts):
+                continue
+            self_int_pairs.add((i, j))
+
+    coplanar_count = 0
+    if check_coplanar and len(bm.faces) >= 2:
+        face_recs = [
+            (0, f.index, f.normal.copy(), f.calc_center_median(), [v.co.copy() for v in f.verts])
+            for f in bm.faces
+            if f.calc_area() >= 1e-7
+        ]
+        coplanar_hits = _detect_coplanar_overlaps_from_faces(face_recs, skip_pairs=self_int_pairs)
+        coplanar_count = len(coplanar_hits)
+
+    total_self_int = len(self_int_pairs) + coplanar_count
+    return {
+        "is_edge_manifold": non_manifold_edges == 0,
+        "is_vertex_manifold": non_manifold_verts == 0,
+        "non_manifold_edges": non_manifold_edges,
+        "non_manifold_verts": non_manifold_verts,
+        "bvh_self_intersections": len(self_int_pairs),
+        "coplanar_overlaps": coplanar_count,
+        "self_intersections": total_self_int,
+        "audit_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
+def _check_scene_mesh_validity(object_name: str | None = None, merge_scene: bool = False) -> dict[str, Any]:
+    """Run `check_mesh_validity` on a single object or the scene's evaluated meshes."""
+    deps = bpy.context.evaluated_depsgraph_get()
+    if object_name:
+        o = bpy.data.objects.get(object_name)
+        if o is None or o.type not in ("MESH", "CURVE", "FONT"):
+            raise ValueError(f"Mesh object not found: {object_name}")
+        targets = [o]
+    else:
+        targets = [o for o in bpy.context.scene.objects if o.type in ("MESH", "CURVE", "FONT")]
+
+    if merge_scene or len(targets) == 1:
+        bm_all = bmesh.new()
+        for o in targets:
+            ev = o.evaluated_get(deps)
+            mesh = ev.to_mesh()
+            bm_tmp = bmesh.new()
+            bm_tmp.from_mesh(mesh)
+            bm_tmp.transform(o.matrix_world)
+            bmesh.ops.remove_doubles(bm_tmp, verts=bm_tmp.verts, dist=1e-4)
+            tmp_m = bpy.data.meshes.new("__val_tmp")
+            bm_tmp.to_mesh(tmp_m)
+            bm_tmp.free()
+            bm_all.from_mesh(tmp_m)
+            bpy.data.meshes.remove(tmp_m)
+            ev.to_mesh_clear()
+        res = check_mesh_validity(bm_all)
+        res["objects_checked"] = len(targets)
+        res["merged"] = bool(merge_scene or len(targets) == 1)
+        bm_all.free()
+        return res
+
+    per_obj = []
+    tot_nme = tot_nmv = tot_bvh = tot_cop = 0
+    for o in targets:
+        ev = o.evaluated_get(deps)
+        mesh = ev.to_mesh()
+        bm = bmesh.new()
+        bm.from_mesh(mesh)
+        bm.transform(o.matrix_world)
+        bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-4)
+        r = check_mesh_validity(bm)
+        bm.free()
+        ev.to_mesh_clear()
+        tot_nme += r["non_manifold_edges"]
+        tot_nmv += r["non_manifold_verts"]
+        tot_bvh += r["bvh_self_intersections"]
+        tot_cop += r["coplanar_overlaps"]
+        if r["non_manifold_edges"] or r["non_manifold_verts"] or r["self_intersections"]:
+            per_obj.append({"name": o.name, **r})
+    return {
+        "objects_checked": len(targets),
+        "merged": False,
+        "is_edge_manifold": tot_nme == 0,
+        "is_vertex_manifold": tot_nmv == 0,
+        "non_manifold_edges": tot_nme,
+        "non_manifold_verts": tot_nmv,
+        "bvh_self_intersections": tot_bvh,
+        "coplanar_overlaps": tot_cop,
+        "self_intersections": tot_bvh + tot_cop,
+        "issues": per_obj[:16],
+    }
+
+
 def _audit_scene(
     *,
     check_clipping: bool = True,
     clip_depth_m: float = 0.08,
     strict_clipping: bool = False,
+    strict_self_intersections: bool = False,
 ) -> dict[str, Any]:
-    """<50ms deterministic pre-VLM geometric gate inside Blender (manifold + normals + floating + BVHTree clipping)."""
+    """<50ms deterministic pre-VLM geometric gate inside Blender.
+
+    Audits edge-manifoldness (watertight), vertex-manifoldness (pinch vertices),
+    intra-mesh & cross-object self-intersections / coplanar overlaps, inverted normals,
+    floating islands, and BVHTree cross-part clipping.
+    """
     t0 = time.perf_counter()
     deps = bpy.context.evaluated_depsgraph_get()
     objs = [o for o in bpy.context.scene.objects if o.type in ("MESH", "CURVE", "FONT")]
@@ -661,12 +962,19 @@ def _audit_scene(
     mx = Vector((-1e9, -1e9, -1e9))
     total_verts = 0
     total_tris = 0
+    total_non_manifold_edges = 0
+    total_non_manifold_verts = 0
+    total_bvh_self_int = 0
+    total_intra_coplanar = 0
+    vertex_manifold_objs = 0
     non_manifold_objs = []
+    mesh_validity_issues = []
     auto_fixed = []
     boxes = []
     bvhs: list[BVHTree | None] = []
+    world_face_records: list[tuple[int, int, Vector, Vector, list[Vector]]] = []
 
-    for o in objs:
+    for obj_idx, o in enumerate(objs):
         ev = o.evaluated_get(deps)
         mesh = ev.to_mesh()
         mesh.calc_loop_triangles()
@@ -675,10 +983,9 @@ def _audit_scene(
         bm = bmesh.new()
         bm.from_mesh(mesh)
         bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-4)
+
         bad_edges = sum(1 for e in bm.edges if not e.is_manifold)
-        if bad_edges > 0:
-            non_manifold_objs.append({"name": o.name, "non_manifold_edges": bad_edges})
-        elif len(bm.faces) >= 4:
+        if bad_edges == 0 and len(bm.faces) >= 4:
             # Zero-token auto-repair of inverted normals on closed meshes
             try:
                 if bm.calc_volume(signed=True) < -1e-6 and o.type == "MESH" and len(o.modifiers) == 0:
@@ -688,15 +995,56 @@ def _audit_scene(
                     bm_live.to_mesh(o.data)
                     bm_live.free()
                     o.data.update()
+                    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
                     auto_fixed.append(f"recalc_normals:{o.name}")
             except Exception:
                 pass
 
-        bvh = None
-        if check_clipping and len(bm.faces) > 0:
-            bm.transform(o.matrix_world)
-            bvh = BVHTree.FromBMesh(bm)
+        bm.transform(o.matrix_world)
+        bm.normal_update()
+        bvh = BVHTree.FromBMesh(bm, epsilon=0.0) if len(bm.faces) > 0 else None
+        validity = check_mesh_validity(bm, bvh=bvh, check_coplanar=True)
         bvhs.append(bvh)
+
+        total_non_manifold_edges += validity["non_manifold_edges"]
+        total_non_manifold_verts += validity["non_manifold_verts"]
+        total_bvh_self_int += validity["bvh_self_intersections"]
+        total_intra_coplanar += validity["coplanar_overlaps"]
+        if validity["non_manifold_verts"] == 0:
+            vertex_manifold_objs += 1
+
+        if validity["non_manifold_edges"] > 0:
+            non_manifold_objs.append({
+                "name": o.name,
+                "non_manifold_edges": validity["non_manifold_edges"],
+                "non_manifold_verts": validity["non_manifold_verts"],
+            })
+        if (
+            validity["non_manifold_edges"] > 0
+            or validity["non_manifold_verts"] > 0
+            or validity["self_intersections"] > 0
+        ):
+            mesh_validity_issues.append({
+                "name": o.name,
+                "non_manifold_edges": validity["non_manifold_edges"],
+                "non_manifold_verts": validity["non_manifold_verts"],
+                "bvh_self_intersections": validity["bvh_self_intersections"],
+                "coplanar_overlaps": validity["coplanar_overlaps"],
+                "self_intersections": validity["self_intersections"],
+            })
+
+        # Collect world-space faces for fast cross-object same-normal coplanar overlap check
+        if check_clipping and len(bm.faces) > 0:
+            for f in bm.faces:
+                if f.calc_area() >= 1e-7:
+                    world_face_records.append((
+                        obj_idx,
+                        f.index,
+                        f.normal.copy(),
+                        f.calc_center_median(),
+                        [v.co.copy() for v in f.verts],
+                    ))
+
         bm.free()
         ev.to_mesh_clear()
 
@@ -753,6 +1101,21 @@ def _audit_scene(
                             if min_ov >= clip_depth_m:
                                 severe_clips.append(rec)
 
+    # Cross-object same-normal coplanar overlap detection (e.g. pier coping corners Z-fighting)
+    cross_coplanar_counts: dict[tuple[int, int], int] = {}
+    if check_clipping and len(world_face_records) >= 2:
+        for oa, _fa, ob, _fb in _detect_coplanar_overlaps_from_faces(world_face_records):
+            if oa != ob:
+                key = (oa, ob) if oa < ob else (ob, oa)
+                cross_coplanar_counts[key] = cross_coplanar_counts.get(key, 0) + 1
+    coplanar_overlap_pairs = [
+        {"a": boxes[i][0], "b": boxes[j][0], "face_pairs": cnt}
+        for (i, j), cnt in sorted(cross_coplanar_counts.items(), key=lambda kv: kv[1], reverse=True)
+    ]
+    total_cross_coplanar = sum(cross_coplanar_counts.values())
+    total_coplanar_overlaps = total_intra_coplanar + total_cross_coplanar
+    total_self_intersections = total_bvh_self_int + total_coplanar_overlaps
+
     comps: dict[int, list[str]] = {}
     for i, (nm, _, _) in enumerate(boxes):
         comps.setdefault(find(i), []).append(nm)
@@ -765,6 +1128,8 @@ def _audit_scene(
     passed = len(non_manifold_objs) == 0 and len(floating) == 0 and n > 0
     if strict_clipping and len(severe_clips) > 0:
         passed = False
+    if strict_self_intersections and (total_self_intersections > 0 or total_non_manifold_verts > 0):
+        passed = False
 
     return {
         "passed": passed,
@@ -773,6 +1138,14 @@ def _audit_scene(
         "tris": total_tris,
         "bounds_zup": [[round(mn.x, 3), round(mn.y, 3), round(mn.z, 3)], [round(mx.x, 3), round(mx.y, 3), round(mx.z, 3)]] if n else [[0, 0, 0], [0, 0, 0]],
         "watertight_objects": n - len(non_manifold_objs),
+        "vertex_manifold_objects": vertex_manifold_objs,
+        "non_manifold_edges": total_non_manifold_edges,
+        "non_manifold_verts": total_non_manifold_verts,
+        "self_intersections": total_self_intersections,
+        "bvh_self_intersections": total_bvh_self_int,
+        "coplanar_overlaps": total_coplanar_overlaps,
+        "coplanar_overlap_pairs": coplanar_overlap_pairs[:16],
+        "mesh_validity_issues": mesh_validity_issues[:16],
         "non_manifold_objects": non_manifold_objs[:10],
         "connected_components": len(comps),
         "floating_islands": floating[:10],
@@ -948,7 +1321,13 @@ def _get_state_digest() -> dict[str, Any]:
     }
 
 
-def _render_cycles(out_path: str, size: int = 960, samples: int = 48, views: list[list[float]] | None = None) -> dict[str, Any]:
+def _render_cycles(
+    out_path: str,
+    size: int = 960,
+    samples: int = 48,
+    views: list[list[float]] | None = None,
+    clay_override: bool = False,
+) -> dict[str, Any]:
     t0 = time.perf_counter()
     scene = bpy.context.scene
     device_used = _configure_cycles_device(scene)
@@ -1027,6 +1406,12 @@ def _render_cycles(out_path: str, size: int = 960, samples: int = 48, views: lis
     scene.camera = cobj
     tmp_objs.append(cobj)
 
+    clay_mat = None
+    prev_override = scene.view_layers[0].material_override if scene.view_layers else None
+    if clay_override and scene.view_layers:
+        clay_mat = _ensure_material("__coevo_neutral_clay", {"rgba": [0.74, 0.72, 0.69, 1.0], "metallic": 0.0, "roughness": 0.60})
+        scene.view_layers[0].material_override = clay_mat
+
     dist = radius * 2.85
     out_files = []
     if views:
@@ -1048,6 +1433,10 @@ def _render_cycles(out_path: str, size: int = 960, samples: int = 48, views: lis
         bpy.ops.render.render(write_still=True)
         out_files.append(str(out_path))
 
+    if clay_override and scene.view_layers:
+        scene.view_layers[0].material_override = prev_override
+    if clay_mat is not None:
+        bpy.data.materials.remove(clay_mat, do_unlink=True)
     for to in tmp_objs:
         bpy.data.objects.remove(to, do_unlink=True)
     bpy.data.worlds.remove(world, do_unlink=True)
@@ -1198,6 +1587,16 @@ def _handle_request(req: dict[str, Any], materials: dict[str, Any]) -> dict[str,
                 check_clipping=bool(req.get("check_clipping", True)),
                 clip_depth_m=float(req.get("clip_depth_m", 0.08)),
                 strict_clipping=bool(req.get("strict_clipping", False)),
+                strict_self_intersections=bool(req.get("strict_self_intersections", False)),
+            ),
+        }
+
+    if cmd == "check_mesh_validity":
+        return {
+            "ok": True,
+            **_check_scene_mesh_validity(
+                object_name=req.get("object_name"),
+                merge_scene=bool(req.get("merge_scene", False)),
             ),
         }
 
@@ -1253,6 +1652,7 @@ def _handle_request(req: dict[str, Any], materials: dict[str, Any]) -> dict[str,
                 size=int(req.get("size", 960)),
                 samples=int(req.get("samples", 48)),
                 views=req.get("views"),
+                clay_override=bool(req.get("clay_override", False)),
             ),
         }
 

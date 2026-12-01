@@ -287,3 +287,207 @@ def test_blender_presets_bvhtree_clipping_and_preserve_uv_bake(tmp_path: Path):
         assert (bake_out / "projected.glb").is_file()
         assert (bake_out / "orm.png").is_file()
         assert (bake_out / "normal.png").is_file()
+
+
+def test_gable_prism_clay_override_and_marso_handoff_dry_run(tmp_path: Path):
+    """Verify watertight gable_prism, clay_override sheet render, readiness gate, and Marso handoff dry-run."""
+    from marso_handoff import evaluate_handoff_readiness, handoff_blend_to_marso
+
+    # 1. Readiness gate logic
+    bad = evaluate_handoff_readiness(
+        {"objects": 8, "watertight_objects": 7, "tris": 2000, "connected_components": 2, "severe_clips": [1, 2]},
+        visual_passed=False,
+        max_severe_clips=0,
+    )
+    assert bad.ready is False
+    assert len(bad.reasons) >= 4
+
+    good = evaluate_handoff_readiness(
+        {"objects": 24, "watertight_objects": 24, "tris": 18000, "connected_components": 1, "severe_clips": []},
+        visual_passed=True,
+        max_severe_clips=2,
+    )
+    assert good.ready is True
+    assert good.score == 1.0
+
+    # 2. Live Blender test: gable_prism + glass separation + clay_override + handoff_blend_to_marso(dry_run=True)
+    with BlenderManifoldBackend() as bk:
+        bk.build_scene(
+            materials={
+                "brick": {"rgba": [0.55, 0.22, 0.16, 1.0], "metallic": 0.0, "roughness": 0.85},
+                "green": {"rgba": [0.15, 0.28, 0.20, 1.0], "metallic": 0.0, "roughness": 0.60},
+                "deep_glass": {"rgba": [0.06, 0.10, 0.14, 1.0], "metallic": 0.1, "roughness": 0.08},
+            },
+            parts=[
+                {"id": "wall_base", "shape": "beveled_box", "extents": [2.4, 1.8, 1.4], "center": [0.0, 0.0, 0.7], "material": "brick"},
+                {"id": "gable_end", "shape": "gable_prism", "extents": [0.16, 1.8, 0.8], "center": [1.12, 0.0, 1.8], "ridge_axis": "x", "material": "green"},
+                {"id": "window_glass", "shape": "beveled_box", "extents": [1.2, 0.05, 0.6], "center": [0.0, -0.90, 0.9], "material": "deep_glass"},
+            ],
+        )
+        audit = bk.audit_scene(check_clipping=True)
+        assert audit["objects"] == 3
+        assert audit["watertight_objects"] == 3
+        assert audit["connected_components"] == 1
+
+        clay_png = tmp_path / "clay_2x2.png"
+        r = bk.render_contact_sheet(clay_png, tile_size=128, samples=4, clay_override=True)
+        assert clay_png.is_file() and r["sheet_size"] == [256, 256]
+
+        snap_blend = tmp_path / "hybrid_ready.blend"
+        bk.save_snapshot(snap_blend)
+
+    handoff_res = handoff_blend_to_marso(
+        snap_blend,
+        tmp_path / "marso_dry",
+        prompt="test architectural signal box",
+        atlas_size=256,
+        dry_run=True,
+    )
+    assert handoff_res["opaque_parts_joined"] == 2
+    assert handoff_res["glass_parts_isolated"] == 1
+    assert Path(handoff_res["atlas_png"]).is_file()
+
+
+@pytest.mark.skipif(not HAS_BLENDER, reason="Blender binary not installed")
+def test_mesh_validity_self_intersections_and_coplanar_overlaps():
+    """Verify GTR-Mesh App. E deterministic watertight, vertex-manifold, self-intersection & coplanar overlap checks."""
+    from marso_handoff import evaluate_handoff_readiness
+
+    with BlenderManifoldBackend() as bk:
+        # 1. Clean single watertight box -> 0 non-manifold edges/verts, 0 self-intersections, 0 coplanar overlaps
+        bk.build_scene(
+            materials={"stone": {"rgba": [0.72, 0.70, 0.65, 1.0], "roughness": 0.85}},
+            parts=[
+                {"id": "clean_box", "shape": "beveled_box", "extents": [1.2, 1.2, 1.0], "center": [0.0, 0.0, 0.5], "material": "stone"},
+            ],
+        )
+        audit_clean = bk.audit_scene(check_clipping=True, strict_self_intersections=True)
+        assert audit_clean["passed"] is True
+        assert audit_clean["non_manifold_edges"] == 0
+        assert audit_clean["non_manifold_verts"] == 0
+        assert audit_clean["self_intersections"] == 0
+        assert audit_clean["coplanar_overlaps"] == 0
+        val_clean = bk.check_mesh_validity(merge_scene=True)
+        assert val_clean["is_edge_manifold"] is True
+        assert val_clean["is_vertex_manifold"] is True
+        assert val_clean["self_intersections"] == 0
+        assert val_clean["coplanar_overlaps"] == 0
+
+        # 2. Overlapping pier coping bars sharing identical top/bottom planes -> caught as coplanar + BVH self-intersections!
+        bk.build_scene(
+            materials={"coping": {"rgba": [0.76, 0.74, 0.70, 1.0], "roughness": 0.82}},
+            parts=[
+                {"id": "coping_x", "shape": "beveled_box", "extents": [1.4, 0.24, 0.12], "center": [0.0, 0.0, 1.0], "bevel": 0.0, "material": "coping"},
+                {"id": "coping_y", "shape": "beveled_box", "extents": [0.24, 1.4, 0.12], "center": [0.0, 0.0, 1.0], "bevel": 0.0, "material": "coping"},
+            ],
+        )
+        audit_bad = bk.audit_scene(check_clipping=True, strict_self_intersections=True)
+        assert audit_bad["passed"] is False
+        assert audit_bad["coplanar_overlaps"] > 0
+        assert audit_bad["self_intersections"] > 0
+        assert len(audit_bad["coplanar_overlap_pairs"]) >= 1
+        assert {audit_bad["coplanar_overlap_pairs"][0]["a"], audit_bad["coplanar_overlap_pairs"][0]["b"]} == {"coping_x", "coping_y"}
+
+        val_merged = bk.check_mesh_validity(merge_scene=True)
+        assert val_merged["non_manifold_edges"] == 0
+        assert val_merged["non_manifold_verts"] == 0
+        assert val_merged["bvh_self_intersections"] > 0
+        assert val_merged["coplanar_overlaps"] > 0
+        assert val_merged["self_intersections"] == val_merged["bvh_self_intersections"] + val_merged["coplanar_overlaps"]
+
+        # 3. Separating coping_y to a clean butt joint (opposite normals touching, no overlap) clears overlaps!
+        bk.patch_scene(upsert=[
+            {"id": "coping_y", "shape": "beveled_box", "extents": [0.24, 1.4, 0.12], "center": [0.0, 0.82, 1.0], "bevel": 0.0, "material": "coping"},
+        ])
+        audit_fixed = bk.audit_scene(check_clipping=True, strict_self_intersections=True)
+        assert audit_fixed["passed"] is True
+        assert audit_fixed["coplanar_overlaps"] == 0
+        assert audit_fixed["self_intersections"] == 0
+
+    # 4. Handoff readiness gate honors optional max_self_intersections bound
+    r_fail = evaluate_handoff_readiness(
+        {"objects": 16, "watertight_objects": 16, "tris": 10000, "connected_components": 1, "self_intersections": 12},
+        max_self_intersections=0,
+    )
+    assert r_fail.ready is False
+    r_ok = evaluate_handoff_readiness(
+        {"objects": 16, "watertight_objects": 16, "tris": 10000, "connected_components": 1, "self_intersections": 0},
+        max_self_intersections=0,
+    )
+    assert r_ok.ready is True
+
+
+@pytest.mark.skipif(not HAS_BLENDER, reason="Blender binary not installed")
+def test_gtr_mesh_visibility_uv_budget_and_specular_mask_dry_run(tmp_path: Path):
+    """Verify visibility-weighted UV texel budgeting, contiguous packing, EXTEND dilation, and specular mask alpha."""
+    import numpy as np
+    from PIL import Image
+    from marso_handoff import handoff_blend_to_marso
+
+    with BlenderManifoldBackend() as bk:
+        bk.build_scene(
+            materials={
+                "matte_brick": {"rgba": [0.54, 0.24, 0.18, 1.0], "metallic": 0.0, "roughness": 0.88},
+                "glossy_brass": {"rgba": [0.82, 0.62, 0.24, 1.0], "metallic": 0.95, "roughness": 0.18},
+            },
+            parts=[
+                {"id": "outer_masonry", "shape": "beveled_box", "extents": [2.4, 2.4, 2.0], "center": [0.0, 0.0, 1.0], "material": "matte_brick"},
+                # Completely occluded interior core (never seen by any canonical exterior camera)
+                {"id": "occluded_core", "shape": "beveled_box", "extents": [1.8, 1.8, 1.5], "center": [0.0, 0.0, 1.0], "material": "matte_brick"},
+                # High-metallic glossy hero cap on top
+                {"id": "brass_cap", "shape": "beveled_box", "extents": [1.0, 1.0, 0.3], "center": [0.0, 0.0, 2.14], "material": "glossy_brass"},
+            ],
+        )
+        snap = tmp_path / "vis_spec_scene.blend"
+        bk.save_snapshot(snap)
+
+    res_uniform = handoff_blend_to_marso(
+        snap,
+        tmp_path / "dry_uniform",
+        prompt="test uniform uv",
+        atlas_size=256,
+        visibility_uv_budget=False,
+        specular_mask_alpha=True,
+        dry_run=True,
+    )
+    res_vis = handoff_blend_to_marso(
+        snap,
+        tmp_path / "dry_vis",
+        prompt="test visibility budgeted uv",
+        atlas_size=256,
+        visibility_uv_budget=True,
+        specular_mask_alpha=True,
+        dry_run=True,
+    )
+
+    # Visibility budgeting reallocates UV area from occluded interior + ground underside to visible exterior
+    assert res_vis["visibility_uv_budget"] is True
+    assert res_uniform["visibility_uv_budget"] is False
+    assert res_vis["occluded_face_pct"] > 20.0
+    assert res_vis["visible_face_pct"] > 30.0
+    assert res_vis["uv_coverage_pct"] > 30.0
+    assert res_vis["visible_uv_coverage_pct"] > res_uniform["visible_uv_coverage_pct"]
+    assert res_vis["effective_texel_density_px_per_m"] > res_uniform["effective_texel_density_px_per_m"]
+
+    # Contiguous island packing + EXTEND pixel dilation + pre-flight validity metadata
+    assert res_vis["bake_margin_px"] == 16
+    assert res_vis["bake_margin_type"] == "EXTEND"
+    assert res_vis["uv_angle_limit_deg"] == 66.0
+    pf = res_vis["preflight_mesh_validity"]
+    assert pf["non_manifold_edges"] == 0
+    assert pf["non_manifold_verts"] == 0
+    assert "self_intersections" in pf and "coplanar_overlaps" in pf
+
+    # Sec. 3.3 Spatial specular mask baked into RGBA alpha channel and wired into shader
+    mask_p = Path(res_vis["specular_mask_png"])
+    assert mask_p.is_file()
+    assert res_vis["specular_mask_wired"] is True
+    im = Image.open(mask_p)
+    assert im.mode == "RGBA"
+    arr = np.asarray(im)
+    assert arr.shape == (256, 256, 4)
+    alpha = arr[:, :, 3].astype(np.float32) / 255.0
+    # Glossy brass regions produce high alpha (>0.65), matte brick regions stay low (<0.20)
+    assert float(alpha.max()) > 0.65
+    assert float(res_vis["specular_mask_stats"]["max"]) > 0.65
+    assert float(res_vis["specular_mask_stats"]["min"]) < 0.20

@@ -176,12 +176,26 @@ class BlenderManifoldBackend:
         check_clipping: bool = True,
         clip_depth_m: float = 0.08,
         strict_clipping: bool = False,
+        strict_self_intersections: bool = False,
     ) -> dict[str, Any]:
         return self.request({
             "cmd": "audit_scene",
             "check_clipping": bool(check_clipping),
             "clip_depth_m": float(clip_depth_m),
             "strict_clipping": bool(strict_clipping),
+            "strict_self_intersections": bool(strict_self_intersections),
+        })
+
+    def check_mesh_validity(
+        self,
+        *,
+        object_name: str | None = None,
+        merge_scene: bool = False,
+    ) -> dict[str, Any]:
+        return self.request({
+            "cmd": "check_mesh_validity",
+            "object_name": object_name,
+            "merge_scene": bool(merge_scene),
         })
 
     def get_state_digest(self) -> dict[str, Any]:
@@ -230,6 +244,7 @@ class BlenderManifoldBackend:
         size: int = 960,
         samples: int = 48,
         views: list[list[float]] | None = None,
+        clay_override: bool = False,
     ) -> dict[str, Any]:
         return self.request({
             "cmd": "render_cycles",
@@ -237,6 +252,7 @@ class BlenderManifoldBackend:
             "size": int(size),
             "samples": int(samples),
             "views": views,
+            "clay_override": bool(clay_override),
         })
 
     def render_contact_sheet(
@@ -246,6 +262,7 @@ class BlenderManifoldBackend:
         tile_size: int = 512,
         samples: int = 32,
         views: list[list[float]] | None = None,
+        clay_override: bool = False,
     ) -> dict[str, Any]:
         """Render 4 calibrated orbit views via Cycles GPU/CPU and stitch a 2x2 contact sheet PNG."""
         from PIL import Image
@@ -260,7 +277,13 @@ class BlenderManifoldBackend:
         out_p = Path(out_png).resolve()
         out_p.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="coevo_sheet_") as td:
-            resp = self.render_cycles(td, size=tile_size, samples=samples, views=use_views)
+            resp = self.render_cycles(
+                td,
+                size=tile_size,
+                samples=samples,
+                views=use_views,
+                clay_override=clay_override,
+            )
             files = [Path(f) for f in resp.get("files", [])]
             if len(files) < 4:
                 raise RuntimeError(f"Expected 4 rendered views for 2x2 sheet, got {len(files)}")

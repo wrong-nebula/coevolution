@@ -43,7 +43,7 @@ Return ONLY valid JSON:
   "upsert": [
     {
       "id": "unique_part_id",
-      "shape": "beveled_box|cast_housing|lathe|bored_collar|sds_cylinder|cone|sphere|curve_tube|arched_wall|sori_roof|fender_arch|text_3d",
+      "shape": "beveled_box|cast_housing|gable_prism|lathe|bored_collar|sds_cylinder|cone|sphere|curve_tube|arched_wall|sori_roof|fender_arch|text_3d|gn_preset",
       "material": "mat_name",
       "center": [x, y, z],
       "rotation_deg": [rx, ry, rz],
@@ -60,6 +60,7 @@ Return ONLY valid JSON:
 Shape parameters:
 - beveled_box: extents=[w,d,h], bevel=0.02, segments=3
 - cast_housing: extents=[w,d,h], taper_top=0.84, rake_front=0.0, bevel=0.05, levels=2
+- gable_prism: extents=[thickness,span,peak_height], ridge_axis="x|y", bevel=0.008 (exact triangular gable wall — ALWAYS use under pitched gable roofs so walls NEVER poke through roof slopes!)
 - lathe: profile_rz=[[r,z],...] (local Z around center, start/end r=0 for solid), sides=32
 - bored_collar: outer_r, bore_r, length, bevel
 - sds_cylinder / cone: radius, radius_top, height, sides=28
@@ -109,20 +110,21 @@ def _call_openrouter_json(
     model: str,
     messages: list[dict[str, Any]],
     effort: str = "low",
-    max_tokens: int = 8192,
+    max_tokens: int = 16384,
     timeout: int = 180,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     last_err: Exception | None = None
-    for attempt in range(2):
+    for attempt in range(3):
         use_msgs = messages if attempt == 0 else _strip_cache_control(messages)
+        use_effort = effort if attempt == 0 else "low"
         payload: dict[str, Any] = {
             "model": model,
             "messages": use_msgs,
-            "temperature": 0.2,
-            "max_tokens": int(max_tokens),
-            "reasoning": {"effort": effort},
+            "temperature": 0.15 if attempt > 0 else 0.2,
+            "max_tokens": int(max_tokens) if attempt == 0 else max(int(max_tokens), 20480),
+            "reasoning": {"effort": use_effort},
         }
-        if attempt == 0:
+        if attempt < 2:
             payload["response_format"] = {"type": "json_object"}
         req = urllib.request.Request(
             "https://openrouter.ai/api/v1/chat/completions",
@@ -233,6 +235,7 @@ class BlenderDeltaSculptor:
         max_repair_turns: int = 1,
         use_prompt_cache: bool = True,
         strict_clipping: bool = False,
+        extra_critique: str = "",
     ) -> DeltaGenerationResult:
         api_key = self._api_key or load_openrouter_key()
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -241,6 +244,7 @@ class BlenderDeltaSculptor:
 
         digest = self.backend.get_state_digest()
         img_max_side = 1024 if is_milestone else 768
+        critique_block = f"\n\nMANDATORY QUALITY-GATE DEFECTS TO FIX:\n{extra_critique.strip()}\n" if extra_critique.strip() else ""
 
         if use_prompt_cache:
             sys_msg: dict[str, Any] = {
@@ -268,7 +272,7 @@ class BlenderDeltaSculptor:
                 {
                     "type": "text",
                     "text": (
-                        f"Generation {generation} focus: {stage_goal}\n\n"
+                        f"Generation {generation} focus: {stage_goal}{critique_block}\n\n"
                         f"{digest['digest']}\n\n"
                         f"Image 2 = Current Blender 2x2 render. Emit a tight, high-craft JSON delta patch for Generation {generation}."
                     ),
@@ -285,7 +289,7 @@ class BlenderDeltaSculptor:
                     "type": "text",
                     "text": (
                         f"Subject: {prompt}\n"
-                        f"Generation {generation} focus: {stage_goal}\n\n"
+                        f"Generation {generation} focus: {stage_goal}{critique_block}\n\n"
                         f"{digest['digest']}\n\n"
                         f"Image 1 = Current Blender 2x2 render. Image 2 = Target FLUX 3 Klein concept 2x2.\n"
                         f"Emit a tight, high-craft JSON delta patch for Generation {generation}."
