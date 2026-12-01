@@ -491,3 +491,144 @@ def test_gtr_mesh_visibility_uv_budget_and_specular_mask_dry_run(tmp_path: Path)
     assert float(alpha.max()) > 0.65
     assert float(res_vis["specular_mask_stats"]["max"]) > 0.65
     assert float(res_vis["specular_mask_stats"]["min"]) < 0.20
+
+
+def test_universal_semantic_albedo_drift_guard():
+    """Verify asset-agnostic Semantic Albedo Drift Guard fixes dark-recess & bleached-wood drift with zero collateral damage."""
+    import numpy as np
+    from marso_handoff import apply_semantic_albedo_guard
+
+    rng = np.random.default_rng(42)
+    # 256x256 semantic atlas vs 512x512 Marso albedo (tests cross-resolution nearest resize too!)
+    sem = np.zeros((256, 256, 3), dtype=np.float32)
+    mar = np.zeros((512, 512, 3), dtype=np.float32)
+
+    # Quadrant 1: Recessed dark oak door (sRGB ~0.34, 0.25, 0.18) mistakenly projected as pale stone (~0.66, 0.64, 0.60) + grain
+    sem[:128, :128] = [0.34, 0.25, 0.18]
+    grain_q1 = rng.normal(0.0, 0.04, size=(256, 256, 1)).astype(np.float32)
+    mar[:256, :256] = np.clip(np.array([0.66, 0.64, 0.60], dtype=np.float32) + grain_q1, 0.0, 1.0)
+
+    # Quadrant 2: Warm oak deck (sRGB ~0.58, 0.48, 0.36) bleached to neutral pale grey (~0.64, 0.63, 0.61) + grain
+    sem[:128, 128:] = [0.58, 0.48, 0.36]
+    grain_q2 = rng.normal(0.0, 0.03, size=(256, 256, 1)).astype(np.float32)
+    mar[:256, 256:] = np.clip(np.array([0.64, 0.63, 0.61], dtype=np.float32) + grain_q2, 0.0, 1.0)
+
+    # Quadrant 3: Well-matched terracotta brick (sRGB ~0.68, 0.38, 0.28) -> must stay untouched!
+    sem[128:, :128] = [0.68, 0.38, 0.28]
+    mar[256:, :256] = np.clip(np.array([0.66, 0.37, 0.27], dtype=np.float32) + rng.normal(0.0, 0.02, (256, 256, 1)), 0.0, 1.0)
+
+    # Quadrant 4: Well-matched pale limestone (sRGB ~0.78, 0.75, 0.69) -> must stay untouched!
+    sem[128:, 128:] = [0.78, 0.75, 0.69]
+    mar[256:, 256:] = np.clip(np.array([0.76, 0.74, 0.68], dtype=np.float32) + rng.normal(0.0, 0.02, (256, 256, 1)), 0.0, 1.0)
+
+    out, stats = apply_semantic_albedo_guard(sem, mar)
+    assert out.shape == mar.shape
+    assert stats["dark_recess_pct"] > 20.0
+    assert stats["bleached_warm_pct"] > 20.0
+
+    # Q1 dark door restored to rich dark oak (lum dropped sharply from 0.64 -> <0.35, warm R-B restored)
+    q1 = out[:256, :256]
+    q1_lum = float((0.299 * q1[..., 0] + 0.587 * q1[..., 1] + 0.114 * q1[..., 2]).mean())
+    assert q1_lum < 0.35
+    assert float((q1[..., 0] - q1[..., 2]).mean()) > 0.10
+
+    # Q2 bleached oak deck restored to warm timber (R-B restored from 0.03 -> >0.14)
+    q2 = out[:256, 256:]
+    assert float((q2[..., 0] - q2[..., 2]).mean()) > 0.14
+
+    # High-frequency grain preserved on corrected Q1 (Pearson corr >= 0.90)
+    g_in = grain_q1[16:-16, 16:-16, 0].ravel()
+    q1_l = (0.299 * q1[..., 0] + 0.587 * q1[..., 1] + 0.114 * q1[..., 2])[16:-16, 16:-16].ravel()
+    q1_hf = q1_l - q1_l.mean()
+    corr = float(np.dot(g_in - g_in.mean(), q1_hf) / (np.linalg.norm(g_in - g_in.mean()) * np.linalg.norm(q1_hf) + 1e-8))
+    assert corr >= 0.90
+
+    # Q3 & Q4 well-matched brick & limestone left untouched (< 0.002 drift)
+    assert float(np.abs(out[256:, :256] - mar[256:, :256]).mean()) < 0.002
+    assert float(np.abs(out[256:, 256:] - mar[256:, 256:]).mean()) < 0.002
+
+
+@pytest.mark.skipif(not HAS_BLENDER, reason="Blender binary not installed")
+def test_gtr_mesh_dual_split_xatlas_generalization_unseen_geometries(tmp_path: Path):
+    """Prove pre-xatlas dual-split visibility packing generalizes across 3 unseen architectural topologies."""
+    from marso_handoff import handoff_blend_to_marso
+
+    unseen_scenes = [
+        (
+            "unseen_gatehouse",
+            {
+                "stone": {"rgba": [0.68, 0.65, 0.58, 1.0], "roughness": 0.85},
+                "slate": {"rgba": [0.24, 0.27, 0.31, 1.0], "roughness": 0.72},
+            },
+            [
+                {"id": "plinth", "shape": "beveled_box", "extents": [5.0, 3.2, 0.6], "center": [0.0, 0.0, 0.3], "material": "stone"},
+                {"id": "tower_l", "shape": "beveled_box", "extents": [1.5, 2.4, 4.2], "center": [-1.5, 0.0, 2.7], "material": "stone"},
+                {"id": "tower_r", "shape": "beveled_box", "extents": [1.5, 2.4, 4.2], "center": [1.5, 0.0, 2.7], "material": "stone"},
+                {"id": "bridge", "shape": "beveled_box", "extents": [2.2, 2.2, 1.6], "center": [0.0, 0.0, 3.8], "material": "stone"},
+                {"id": "inner_core_l", "shape": "beveled_box", "extents": [1.0, 1.8, 3.6], "center": [-1.5, 0.0, 2.6], "material": "stone"},
+                {"id": "inner_core_r", "shape": "beveled_box", "extents": [1.0, 1.8, 3.6], "center": [1.5, 0.0, 2.6], "material": "stone"},
+                {"id": "roof_cap", "shape": "gable_prism", "extents": [4.8, 2.6, 1.3], "center": [0.0, 0.0, 5.45], "ridge_axis": "x", "material": "slate"},
+            ],
+        ),
+        (
+            "unseen_bell_pavilion",
+            {
+                "marble": {"rgba": [0.80, 0.77, 0.72, 1.0], "roughness": 0.68},
+                "copper": {"rgba": [0.28, 0.54, 0.46, 1.0], "metallic": 0.65, "roughness": 0.42},
+            },
+            [
+                {"id": "step_base", "shape": "cylinder", "radius": 2.4, "height": 0.5, "segments": 8, "center": [0.0, 0.0, 0.25], "material": "marble"},
+                {"id": "drum", "shape": "cylinder", "radius": 1.8, "height": 2.6, "segments": 8, "center": [0.0, 0.0, 1.8], "material": "marble"},
+                {"id": "inner_drum", "shape": "cylinder", "radius": 1.3, "height": 2.2, "segments": 8, "center": [0.0, 0.0, 1.7], "material": "marble"},
+                {"id": "inner_baffle", "shape": "beveled_box", "extents": [1.4, 1.4, 1.6], "center": [0.0, 0.0, 1.6], "material": "marble"},
+                {"id": "cupola", "shape": "cylinder", "radius": 1.6, "height": 1.2, "segments": 16, "center": [0.0, 0.0, 3.7], "material": "copper"},
+            ],
+        ),
+        (
+            "unseen_windmill_silo",
+            {
+                "stucco": {"rgba": [0.76, 0.70, 0.58, 1.0], "roughness": 0.86},
+                "timber": {"rgba": [0.36, 0.24, 0.15, 1.0], "roughness": 0.78},
+            },
+            [
+                {"id": "silo_body", "shape": "cylinder", "radius": 1.7, "height": 5.2, "segments": 16, "center": [0.0, 0.0, 2.6], "material": "stucco"},
+                {"id": "silo_inner_shaft", "shape": "cylinder", "radius": 1.2, "height": 4.6, "segments": 12, "center": [0.0, 0.0, 2.5], "material": "timber"},
+                {"id": "granary_wing", "shape": "beveled_box", "extents": [2.8, 2.2, 2.4], "center": [2.2, 0.0, 1.2], "material": "stucco"},
+                {"id": "granary_inner", "shape": "beveled_box", "extents": [2.2, 1.6, 1.8], "center": [2.2, 0.0, 1.1], "material": "timber"},
+                {"id": "granary_roof", "shape": "gable_prism", "extents": [3.0, 2.4, 1.1], "center": [2.2, 0.0, 2.95], "ridge_axis": "x", "material": "timber"},
+            ],
+        ),
+    ]
+
+    for scene_name, mats, parts in unseen_scenes:
+        with BlenderManifoldBackend() as bk:
+            bk.build_scene(materials=mats, parts=parts)
+            snap = tmp_path / f"{scene_name}.blend"
+            bk.save_snapshot(snap)
+
+        res_unif = handoff_blend_to_marso(
+            snap,
+            tmp_path / f"{scene_name}_unif",
+            prompt=f"test {scene_name}",
+            atlas_size=128,
+            visibility_uv_budget=False,
+            specular_mask_alpha=False,
+            dry_run=True,
+        )
+        res_dual = handoff_blend_to_marso(
+            snap,
+            tmp_path / f"{scene_name}_dual",
+            prompt=f"test {scene_name}",
+            atlas_size=128,
+            visibility_uv_budget=True,
+            specular_mask_alpha=False,
+            dry_run=True,
+        )
+        assert res_dual["uv_packer"] in ("xatlas_dual_vis", "blender_convex")
+        assert res_dual["visible_uv_coverage_pct"] > res_unif["visible_uv_coverage_pct"] * 1.15, (
+            f"{scene_name}: expected >15% visible UV boost, got {res_dual['visible_uv_coverage_pct']}% vs {res_unif['visible_uv_coverage_pct']}%"
+        )
+        assert res_dual["effective_texel_density_px_per_m"] > res_unif["effective_texel_density_px_per_m"], (
+            f"{scene_name}: expected higher effective density, got {res_dual['effective_texel_density_px_per_m']} vs {res_unif['effective_texel_density_px_per_m']}"
+        )
+        assert res_dual["preflight_mesh_validity"]["non_manifold_edges"] == 0
