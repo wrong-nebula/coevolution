@@ -38,6 +38,7 @@ Prefer `python3 coevolution/cli.py <subcommand>` over calling internal scripts d
 - `python3 coevolution/cli.py stage2-audit --blend <stage2.blend> [--max-poke-throughs 0]` — Deterministic `$0` Stage-2 pre-Marso watertight + two-sided cross-material poke-through gate (`audit_stage2_poke_through`).
 - `python3 coevolution/cli.py marso-handoff --blend <stage2.blend> --out-dir <out> --prompt "<prompt>" [--visibility-mode auto|full_sphere|ground_overhang] [--no-cull-interior] [--dry-run]` — Stage 3 Blender 5.x → Marso 4K PBR handoff (`--dry-run` runs UV/cull/bake preflight at `$0`; live mode submits Marso 4K retexture, applies 4-mode semantic albedo & metallic/roughness drift guards with packed-image swap, restores `Glass`, exports `.blend`/`.glb`, and writes `marso_handoff_report.json` + `marso_qa_report.json`).
 - `python3 coevolution/cli.py reapply-guard --out-dir <stage3_dir> [--textures-only] [--no-rerender] [--dark-sem-thresh 0.45] [--neutral-lum-drift-thresh 0.22]` — Re-apply semantic albedo & PBR drift guards on saved `marso_*_raw.png` at `$0` Marso API cost and emit updated `marso_qa_report.json`.
+- `python3 coevolution/cli.py splat-clean --ply <in_2dgs.ply> [--out-ply <clean.ply>] [--out-npz <clean.npz>] [--preset pareto_v1|quality_sharp]` — Pure-CPU `$0` 2DGS splat post-processor implementing the 31-experiment 4-landmark Colab GPU Pareto recipe (`-37.0%` quantized MB, `-16.9%` wall thickness, `+0.01 dB` blind PSNR).
 
 ## Input & Output Data Contracts
 

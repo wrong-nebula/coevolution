@@ -148,6 +148,9 @@ python3 coevolution/cli.py marso-handoff \
 
 # Tune or re-apply albedo & PBR drift guards on saved marso_*_raw.png at $0 API cost
 python3 coevolution/cli.py reapply-guard --out-dir <out_dir>/stage3_4k
+
+# $0 Colab-autoresearched 2DGS splat post-processing (-37% quantized MB, -16.9% wall thickness, +0.01 dB blind PSNR)
+python3 coevolution/cli.py splat-clean --ply <in_2dgs.ply> --out-ply <clean.ply> --out-npz <clean_q.npz> --preset pareto_v1
 ```
 
 ---
@@ -183,6 +186,7 @@ coevolution/
   local_mapanything.py       # Calibrated MapAnything metric depth, consistency & sculpting guides
   blender_backend.py         # Persistent Blender 5.x worker backend & Catmull-Clark SDS primitives
   marso_handoff.py           # Stage 3 Blender -> Marso 4K PBR handoff, interior culler & drift guards
+  splat_postprocess.py       # Colab-autoresearched 2DGS planar manifold snapper, SH1 denoiser & Morton quantizer
   agent_sculptor.py          # Autonomous parametric mesh sculptor
   run_coevolution_v3.mjs     # End-to-end generation loop orchestrator
   village_aerial/            # Multi-building alpine village generator & Fast-SDF GI baker

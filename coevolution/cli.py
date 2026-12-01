@@ -26,6 +26,7 @@ TEST_FILES = [
     "coevolution/test_paint_registration.py",
     "coevolution/test_coevolution_v4_suite.py",
     "coevolution/test_blender_backend.py",
+    "coevolution/test_splat_postprocess.py",
 ]
 
 
@@ -334,6 +335,20 @@ def cmd_stage2_audit(args: argparse.Namespace) -> int:
     return 0 if readiness.ready else 1
 
 
+def cmd_splat_clean(args: argparse.Namespace) -> int:
+    sys.path.insert(0, str(COEVO))
+    from splat_postprocess import clean_2dgs_ply_file
+
+    stats = clean_2dgs_ply_file(
+        args.ply,
+        out_ply=args.out_ply or None,
+        out_npz=args.out_npz or None,
+        preset=args.preset,
+    )
+    print(json.dumps(stats, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="coevolution",
@@ -458,6 +473,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--pierce-normal-dot", type=float, default=-0.55)
     s.add_argument("--deep-area-frac", type=float, default=0.30)
     s.set_defaults(func=cmd_stage2_audit)
+
+    s = sub.add_parser("splat-clean", help="Run $0 Colab-autoresearched 2DGS splat post-processing (planar snap, SH1 denoise, Morton quantize)")
+    s.add_argument("--ply", required=True, help="Input 2DGS SH1 binary .ply file")
+    s.add_argument("--out-ply", default="", help="Optional output cleaned .ply path")
+    s.add_argument("--out-npz", default="", help="Optional output quantized Morton .npz path")
+    s.add_argument("--preset", choices=["pareto_v1", "quality_sharp"], default="pareto_v1")
+    s.set_defaults(func=cmd_splat_clean)
 
     return p
 

@@ -1,0 +1,79 @@
+"""Pure-CPU $0 unit tests for Colab-autoresearched 2DGS splat post-processing (`splat_postprocess.py`)."""
+from __future__ import annotations
+
+from pathlib import Path
+import numpy as np
+
+from cli import build_parser
+from splat_postprocess import (
+    clean_2dgs_ply_file,
+    load_2dgs_ply,
+    measure_wall_thickness_p50,
+    process_2dgs_splat,
+    save_2dgs_ply,
+)
+
+
+def _make_synthetic_fuzzy_wall_splat(n_wall: int = 2400, n_corner: int = 400, seed: int = 42) -> dict[str, np.ndarray]:
+    rng = np.random.default_rng(seed)
+    # Fuzzy double-walled planar facade at y ~ 0 (realistic ~0.26 initial k=30 PCA thickness)
+    wx = rng.uniform(0.0, 5.0, size=n_wall)
+    wz = rng.uniform(0.0, 3.5, size=n_wall)
+    wy = rng.normal(0.0, 0.045, size=n_wall)
+    wall_xyz = np.stack([wx, wy, wz], axis=-1)
+
+    # Perpendicular corner wing at x ~ 5.0, y in [0, 2.5]
+    cy = rng.uniform(0.0, 2.5, size=n_corner)
+    cz = rng.uniform(0.0, 3.5, size=n_corner)
+    cx = 5.0 + rng.normal(0.0, 0.025, size=n_corner)
+    corner_xyz = np.stack([cx, cy, cz], axis=-1)
+
+    xyz = np.vstack([wall_xyz, corner_xyz]).astype(np.float32)
+    n = len(xyz)
+    sh0 = rng.uniform(-0.8, 0.8, size=(n, 1, 3)).astype(np.float32)
+    shN = rng.normal(0.0, 0.35, size=(n, 3, 3)).astype(np.float32)
+    op = rng.uniform(-1.5, 2.5, size=(n,)).astype(np.float32)
+    sc = np.log(rng.uniform(0.04, 0.18, size=(n, 3))).astype(np.float32)
+    qt = rng.normal(0.0, 1.0, size=(n, 4)).astype(np.float32)
+    qt /= np.maximum(np.linalg.norm(qt, axis=-1, keepdims=True), 1e-8)
+    return {"means": xyz, "sh0": sh0, "shN": shN, "opacities": op, "scales": sc, "quats": qt}
+
+
+def test_splat_postprocess_pareto_recipe_and_ply_roundtrip(tmp_path: Path):
+    """Verify Pareto v1 recipe tightens wall thickness, zeros noisy SH1, shrinks quantized MB, and round-trips PLY."""
+    parser = build_parser()
+    args = parser.parse_args(["splat-clean", "--ply", "in.ply", "--out-ply", "out.ply", "--preset", "pareto_v1"])
+    assert args.command == "splat-clean" and args.preset == "pareto_v1"
+
+    sp = _make_synthetic_fuzzy_wall_splat()
+    in_ply = tmp_path / "raw_2dgs.ply"
+    out_ply = tmp_path / "clean_2dgs.ply"
+    out_npz = tmp_path / "clean_2dgs_q.npz"
+    save_2dgs_ply(sp, in_ply)
+
+    reloaded = load_2dgs_ply(in_ply)
+    assert reloaded["means"].shape == sp["means"].shape
+    assert reloaded["shN"].shape == (len(sp["means"]), 3, 3)
+
+    stats = clean_2dgs_ply_file(in_ply, out_ply=out_ply, out_npz=out_npz, preset="pareto_v1")
+    assert out_ply.is_file() and out_npz.is_file()
+    # 1. Importance pruning (~12% removed)
+    assert 85.0 <= stats["keep_pct"] <= 92.0
+    # 2. 2-pass planar manifold snapping significantly collapses fuzzy wall thickness (>25% reduction!)
+    assert stats["wall_thick_delta_pct"] < -25.0
+    assert stats["wall_thick_after"] < stats["wall_thick_before"]
+    # 3. SH1 zeroed + 6-bit Morton quantization slashes compressed .npz size by >25%
+    assert stats["size_delta_pct"] < -25.0
+
+    # Verify saved PLY has SH1 zeroed and valid normalized quaternions
+    sp_out = load_2dgs_ply(out_ply)
+    assert float(np.abs(sp_out["shN"]).max()) < 1e-6
+    q_norms = np.linalg.norm(sp_out["quats"], axis=-1)
+    assert float(np.abs(q_norms - 1.0).max()) < 1e-4
+
+    # Verify quality_sharp preset keeps 100% of surfels while still tightening wall thickness & cutting MB
+    cleaned_q, stats_q = process_2dgs_splat(sp, preset="quality_sharp")
+    assert stats_q["keep_pct"] == 100.0
+    assert stats_q["wall_thick_after"] < stats_q["wall_thick_before"]
+    assert stats_q["size_delta_pct"] < -15.0
+    assert measure_wall_thickness_p50(cleaned_q["means"], cleaned_q["opacities"]) < stats_q["wall_thick_before"]
