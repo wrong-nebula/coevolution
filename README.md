@@ -130,6 +130,9 @@ python3 coevolution/cli.py offline-v3 --views-dir <gen_dir>/views --glb <blockou
 ### 4. Stage 3 Blender 5.x → Marso 4K PBR Handoff & `$0` Guard Re-Application
 
 ```bash
+# $0 Stage-2 watertight + cross-material poke-through gate before Marso
+python3 coevolution/cli.py stage2-audit --blend <stage2_asset.blend> --max-poke-throughs 0
+
 # $0 dry-run preflight (interior culling, dual-split xatlas UVs, 2K semantic + PBR mask bake)
 python3 coevolution/cli.py marso-handoff \
   --blend <stage2_asset.blend> \

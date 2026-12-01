@@ -314,6 +314,26 @@ def cmd_reapply_guard(args: argparse.Namespace) -> int:
     return 0 if qa.get("passed", True) else 0
 
 
+def cmd_stage2_audit(args: argparse.Namespace) -> int:
+    sys.path.insert(0, str(COEVO))
+    from marso_handoff import audit_stage2_poke_through, evaluate_handoff_readiness
+
+    audit = audit_stage2_poke_through(
+        blend_path=args.blend,
+        pierce_normal_dot=args.pierce_normal_dot,
+        deep_area_frac=args.deep_area_frac,
+    )
+    readiness = evaluate_handoff_readiness(
+        audit,
+        min_objects=args.min_objects,
+        min_tris=args.min_tris,
+        max_poke_throughs=args.max_poke_throughs,
+    )
+    out = {**audit, "readiness": {"ready": readiness.ready, "score": readiness.score, "reasons": readiness.reasons}}
+    print(json.dumps(out, indent=2))
+    return 0 if readiness.ready else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="coevolution",
@@ -429,6 +449,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--hero-size", type=int, default=1024)
     s.add_argument("--hero-samples", type=int, default=64)
     s.set_defaults(func=cmd_reapply_guard)
+
+    s = sub.add_parser("stage2-audit", help="Run $0 Stage-2 watertight + cross-material poke-through gate before Marso 4K handoff")
+    s.add_argument("--blend", required=True, help="Stage 2 multi-part .blend file to audit")
+    s.add_argument("--max-poke-throughs", type=int, default=0)
+    s.add_argument("--min-objects", type=int, default=1)
+    s.add_argument("--min-tris", type=int, default=100)
+    s.add_argument("--pierce-normal-dot", type=float, default=-0.55)
+    s.add_argument("--deep-area-frac", type=float, default=0.30)
+    s.set_defaults(func=cmd_stage2_audit)
 
     return p
 

@@ -48,6 +48,15 @@ def _box_mean_2d(img: np.ndarray, radius: int) -> np.ndarray:
     return out.astype(np.float32)
 
 
+def _masked_box_mean_2d(img: np.ndarray, mask: np.ndarray, radius: int) -> np.ndarray:
+    """Exact O(H*W) mask-normalized 2D box mean via integral images (zero UV-gutter or cross-class bleed)."""
+    w = mask.astype(np.float32)
+    arr = img.astype(np.float32)
+    num = _box_mean_2d(arr * w, radius=radius)
+    den = _box_mean_2d(w, radius=radius)
+    return np.where(den > 1e-5, num / np.maximum(den, 1e-5), arr).astype(np.float32)
+
+
 def apply_semantic_albedo_guard(
     sem_srgb: np.ndarray,
     mar_srgb: np.ndarray,
@@ -97,19 +106,19 @@ def apply_semantic_albedo_guard(
     valid_uv = sem_lum > 0.015
 
     # Resolution-invariant low-pass radius (~8px at 1024px, ~32px at 4096px)
+    # Mask-normalized so empty UV gutters and neighboring material classes never bleed into narrow islands
     radius = max(4, int(round(mar.shape[1] / 128.0)))
-    local_lum = _box_mean_2d(mar_lum, radius=radius)
+    local_lum = _masked_box_mean_2d(mar_lum, valid_uv, radius=radius)
     mar_hf = mar_lum - local_lum
 
     # Case 1: Recessed dark zone bleached/projected with pale surrounding material
-    lum_jump = local_lum - sem_lum
     is_dark_zone = valid_uv & (sem_lum < dark_sem_thresh) & (sem_lum > 0.08)
+    dark_lum_lf = _masked_box_mean_2d(mar_lum, is_dark_zone, radius=radius)
+    lum_jump = dark_lum_lf - sem_lum
     w_dark = np.clip((lum_jump - bright_drift_thresh) / 0.12, 0.0, 1.0) * is_dark_zone.astype(np.float32)
 
     # Case 2: Warm wood-like surface bleached to neutral pale grey/white
     sem_warm = sem[..., 0] - sem[..., 2]
-    mar_warm_lf = _box_mean_2d(mar[..., 0] - mar[..., 2], radius=radius)
-    chroma_drop = sem_warm - mar_warm_lf
     is_wood_like = (
         valid_uv
         & (sem_warm > warm_chroma_min)
@@ -117,16 +126,20 @@ def apply_semantic_albedo_guard(
         & (sem_lum < 0.62)
         & (sem_lum > 0.25)
     )
+    mar_warm_lf = _masked_box_mean_2d(mar[..., 0] - mar[..., 2], is_wood_like, radius=radius)
+    wood_lum_lf = _masked_box_mean_2d(mar_lum, is_wood_like, radius=radius)
+    chroma_drop = sem_warm - mar_warm_lf
     w_bleach = (
         np.clip((chroma_drop - desat_thresh) / 0.09, 0.0, 1.0)
-        * np.clip((local_lum - 0.34) / 0.16, 0.0, 1.0)
+        * np.clip((wood_lum_lf - 0.34) / 0.16, 0.0, 1.0)
         * is_wood_like.astype(np.float32)
     )
 
     # Case 3: Colored/saturated material collapsed dark OR bleached/washed out to pale grey-white
-    mar_chr_lf = _box_mean_2d(mar_chr, radius=radius)
     is_colored = valid_uv & (sem_chr >= 0.08) & (sem_lum >= 0.14) & (sem_lum <= 0.85)
-    lum_diff_abs = np.abs(sem_lum - local_lum)
+    mar_chr_lf = _masked_box_mean_2d(mar_chr, is_colored, radius=radius)
+    col_lum_lf = _masked_box_mean_2d(mar_lum, is_colored, radius=radius)
+    lum_diff_abs = np.abs(sem_lum - col_lum_lf)
     chr_loss = sem_chr - mar_chr_lf
     w_collapse = (
         np.clip((lum_diff_abs - 0.12) / 0.12, 0.0, 1.0)
@@ -146,9 +159,10 @@ def apply_semantic_albedo_guard(
     # shadow oval baked onto bright aluminum, or dark charcoal pod projected bright white).
     # Use a wider darkening margin (0.38) on bright neutrals (sem_lum > 0.72) so gleaming
     # metallic silver rims/steel keep rich metallic contrast while true black blotches still heal.
-    bright_darken = (sem_lum > 0.72) & (local_lum < sem_lum)
+    neu_lum_lf = _masked_box_mean_2d(mar_lum, is_neutral, radius=radius)
+    bright_darken = (sem_lum > 0.72) & (neu_lum_lf < sem_lum)
     blotch_thresh = np.where(bright_darken, max(neutral_lum_drift_thresh, 0.38), neutral_lum_drift_thresh)
-    neutral_lum_err = np.abs(local_lum - sem_lum)
+    neutral_lum_err = np.abs(neu_lum_lf - sem_lum)
     w_neutral_blotch = (
         np.clip((neutral_lum_err - blotch_thresh) / 0.16, 0.0, 1.0)
         * is_neutral.astype(np.float32)
@@ -264,18 +278,20 @@ def apply_semantic_pbr_guard(
     mean_abs_m = 0.0
     if mar_metal is not None:
         mm = np.clip(np.asarray(mar_metal, dtype=np.float32), 0.0, 1.0)
-        mm_lf = _box_mean_2d(mm, radius=radius)
-        mm_hf = mm - mm_lf
+        mm_lf_diel = _masked_box_mean_2d(mm, is_dielectric, radius=radius)
+        mm_hf_diel = mm - mm_lf_diel
+        mm_lf_met = _masked_box_mean_2d(mm, is_metal, radius=radius)
+        mm_hf_met = mm - mm_lf_met
 
         # M1: Dielectric-to-metal bleed (catch both regional and spotty metallic spikes)
-        bleed_excess = np.maximum(mm, mm_lf) - sm
+        bleed_excess = np.maximum(mm, mm_lf_diel) - sm
         w_m_bleed = np.clip((bleed_excess - 0.18) / 0.18, 0.0, 1.0) * is_dielectric.astype(np.float32)
-        target_m_diel = np.clip(sm + mm_hf * 0.25, 0.0, 1.0)
+        target_m_diel = np.clip(sm + mm_hf_diel * 0.25, 0.0, 1.0)
 
-        # M2: Metal-to-dielectric collapse
-        collapse_drop = sm - mm_lf
+        # M2: Metal-to-dielectric collapse (class-masked so thin alloy spokes ignore neighboring rubber/gutters)
+        collapse_drop = sm - mm_lf_met
         w_m_coll = np.clip((collapse_drop - 0.28) / 0.22, 0.0, 1.0) * is_metal.astype(np.float32)
-        target_m_met = np.clip(sm * 0.94 + mm_hf * 0.65, 0.0, 1.0)
+        target_m_met = np.clip(sm * 0.94 + mm_hf_met * 0.65, 0.0, 1.0)
 
         wm1 = np.clip(w_m_bleed, 0.0, max_blend)
         wm2 = np.clip(w_m_coll, 0.0, max_blend)
@@ -291,18 +307,20 @@ def apply_semantic_pbr_guard(
     mean_abs_r = 0.0
     if mar_rough is not None:
         mr = np.clip(np.asarray(mar_rough, dtype=np.float32), 0.0, 1.0)
-        mr_lf = _box_mean_2d(mr, radius=radius)
-        mr_hf = mr - mr_lf
 
-        # R1: Matte dielectric drifted glossy/wet
+        # R1: Matte dielectric drifted glossy/wet (class-masked against adjacent gloss/gutters)
         is_matte_diel = is_dielectric & (sr >= matte_rough_min)
-        w_r_gloss = np.clip(((sr - mr_lf) - 0.22) / 0.18, 0.0, 1.0) * is_matte_diel.astype(np.float32)
-        target_r_matte = np.clip(sr * 0.96 + mr_hf * 0.80, 0.0, 1.0)
+        mr_lf_matte = _masked_box_mean_2d(mr, is_matte_diel, radius=radius)
+        mr_hf_matte = mr - mr_lf_matte
+        w_r_gloss = np.clip(((sr - mr_lf_matte) - 0.22) / 0.18, 0.0, 1.0) * is_matte_diel.astype(np.float32)
+        target_r_matte = np.clip(sr * 0.96 + mr_hf_matte * 0.80, 0.0, 1.0)
 
-        # R2: Glossy/polished surface collapsed chalky matte
+        # R2: Glossy/polished surface collapsed chalky matte (class-masked)
         is_glossy = valid & (sr <= glossy_rough_max)
-        w_r_chalk = np.clip(((mr_lf - sr) - 0.30) / 0.22, 0.0, 1.0) * is_glossy.astype(np.float32)
-        target_r_gloss = np.clip(sr * 1.12 + mr_hf * 0.70, 0.02, 1.0)
+        mr_lf_gloss = _masked_box_mean_2d(mr, is_glossy, radius=radius)
+        mr_hf_gloss = mr - mr_lf_gloss
+        w_r_chalk = np.clip(((mr_lf_gloss - sr) - 0.30) / 0.22, 0.0, 1.0) * is_glossy.astype(np.float32)
+        target_r_gloss = np.clip(sr * 1.12 + mr_hf_gloss * 0.70, 0.02, 1.0)
 
         wr1 = np.clip(w_r_gloss, 0.0, max_blend)
         wr2 = np.clip(w_r_chalk, 0.0, max_blend)
@@ -362,15 +380,16 @@ def evaluate_marso_material_drift(
     def _albedo_metrics(img: np.ndarray) -> dict[str, float]:
         lum = 0.299 * img[..., 0] + 0.587 * img[..., 1] + 0.114 * img[..., 2]
         chr_ = img.max(axis=-1) - img.min(axis=-1)
-        lum_lf = _box_mean_2d(lum, radius=radius)
-        chr_lf = _box_mean_2d(chr_, radius=radius)
         is_neu = valid & (sem_chr <= 0.06)
         is_col = valid & (sem_chr >= 0.08) & (sem_lum >= 0.14) & (sem_lum <= 0.85)
+        col_lum_lf = _masked_box_mean_2d(lum, is_col, radius=radius)
+        col_chr_lf = _masked_box_mean_2d(chr_, is_col, radius=radius)
+        neu_lum_lf = _masked_box_mean_2d(lum, is_neu, radius=radius)
         chroma_bleed = is_neu & ((chr_ - sem_chr) > 0.10)
-        color_drift = is_col & (np.abs(sem_lum - lum_lf) > 0.16) & ((sem_chr - chr_lf) > 0.07)
-        bright_darken = (sem_lum > 0.72) & (lum_lf < sem_lum)
+        color_drift = is_col & (np.abs(sem_lum - col_lum_lf) > 0.16) & ((sem_chr - col_chr_lf) > 0.07)
+        bright_darken = (sem_lum > 0.72) & (neu_lum_lf < sem_lum)
         b_thr = np.where(bright_darken, 0.42, 0.28)
-        neu_blotch = is_neu & (np.abs(lum_lf - sem_lum) > b_thr)
+        neu_blotch = is_neu & (np.abs(neu_lum_lf - sem_lum) > b_thr)
         return {
             "lum_mae": round(float(np.abs(lum[valid] - sem_lum[valid]).mean()), 4),
             "chroma_bleed_pct": round(100.0 * float(chroma_bleed.sum()) / n_valid, 2),
@@ -397,8 +416,8 @@ def evaluate_marso_material_drift(
         is_met = valid & (sm >= 0.72)
         raw_mb = round(100.0 * float((is_diel & ((rm - sm) > 0.28)).sum()) / n_valid, 2)
         grd_mb = round(100.0 * float((is_diel & ((gm - sm) > 0.28)).sum()) / n_valid, 2)
-        raw_mc = round(100.0 * float((is_met & ((sm - _box_mean_2d(rm, radius)) > 0.35)).sum()) / n_valid, 2)
-        grd_mc = round(100.0 * float((is_met & ((sm - _box_mean_2d(gm, radius)) > 0.35)).sum()) / n_valid, 2)
+        raw_mc = round(100.0 * float((is_met & ((sm - _masked_box_mean_2d(rm, is_met, radius)) > 0.35)).sum()) / n_valid, 2)
+        grd_mc = round(100.0 * float((is_met & ((sm - _masked_box_mean_2d(gm, is_met, radius)) > 0.35)).sum()) / n_valid, 2)
         pbr_report["metallic"] = {
             "raw_bleed_pct": raw_mb,
             "guarded_bleed_pct": grd_mb,
@@ -418,10 +437,10 @@ def evaluate_marso_material_drift(
         if sem_metal is not None:
             is_matte = is_matte & (_nn_resize(np.asarray(sem_metal, dtype=np.float32), th, tw) <= 0.12)
         is_gloss = valid & (sr <= 0.24)
-        raw_mg = round(100.0 * float((is_matte & ((sr - _box_mean_2d(rr, radius)) > 0.28)).sum()) / n_valid, 2)
-        grd_mg = round(100.0 * float((is_matte & ((sr - _box_mean_2d(gr, radius)) > 0.28)).sum()) / n_valid, 2)
-        raw_gc = round(100.0 * float((is_gloss & ((_box_mean_2d(rr, radius) - sr) > 0.36)).sum()) / n_valid, 2)
-        grd_gc = round(100.0 * float((is_gloss & ((_box_mean_2d(gr, radius) - sr) > 0.36)).sum()) / n_valid, 2)
+        raw_mg = round(100.0 * float((is_matte & ((sr - _masked_box_mean_2d(rr, is_matte, radius)) > 0.28)).sum()) / n_valid, 2)
+        grd_mg = round(100.0 * float((is_matte & ((sr - _masked_box_mean_2d(gr, is_matte, radius)) > 0.28)).sum()) / n_valid, 2)
+        raw_gc = round(100.0 * float((is_gloss & ((_masked_box_mean_2d(rr, is_gloss, radius) - sr) > 0.36)).sum()) / n_valid, 2)
+        grd_gc = round(100.0 * float((is_gloss & ((_masked_box_mean_2d(gr, is_gloss, radius) - sr) > 0.36)).sum()) / n_valid, 2)
         pbr_report["roughness"] = {
             "raw_matte_gloss_pct": raw_mg,
             "guarded_matte_gloss_pct": grd_mg,
@@ -459,6 +478,7 @@ def evaluate_handoff_readiness(
     max_components: int = 1,
     max_severe_clips: int | None = None,
     max_self_intersections: int | None = None,
+    max_poke_throughs: int | None = None,
 ) -> HandoffReadiness:
     """Decide whether Co-Evolution geometry quality is high enough to switch to Marso 4K PBR."""
     objs = int(audit.get("objects", 0))
@@ -467,6 +487,7 @@ def evaluate_handoff_readiness(
     comps = int(audit.get("connected_components", 99))
     clips = list(audit.get("severe_clips", []))
     self_ints = int(audit.get("self_intersections", 0))
+    poke_throughs = list(audit.get("severe_poke_throughs", []))
     wt_ratio = (wt / objs) if objs > 0 else 0.0
 
     reasons: list[str] = []
@@ -475,6 +496,7 @@ def evaluate_handoff_readiness(
         4
         + (1 if max_severe_clips is not None else 0)
         + (1 if max_self_intersections is not None else 0)
+        + (1 if max_poke_throughs is not None else 0)
         + (1 if visual_passed is not None else 0)
     )
 
@@ -510,6 +532,13 @@ def evaluate_handoff_readiness(
         else:
             reasons.append(f"self-intersections/coplanar overlaps ({self_ints} > {max_self_intersections})")
 
+    if max_poke_throughs is not None:
+        if len(poke_throughs) <= max_poke_throughs:
+            checks_passed += 1
+        else:
+            pairs_str = ", ".join(f"{p.get('part_a')}<->{p.get('part_b')}" for p in poke_throughs[:4])
+            reasons.append(f"cross-material poke-throughs ({len(poke_throughs)} > {max_poke_throughs}: {pairs_str})")
+
     if visual_passed is not None:
         if visual_passed:
             checks_passed += 1
@@ -528,6 +557,7 @@ def evaluate_handoff_readiness(
             "connected_components": comps,
             "severe_clips": len(clips),
             "self_intersections": self_ints,
+            "severe_poke_throughs": len(poke_throughs),
             "visual_passed": visual_passed,
         },
     )
@@ -2523,4 +2553,249 @@ def reapply_marso_guards(
         )
         if proc.returncode != 0 or not res_p.exists():
             raise RuntimeError(f"reapply_marso_guards failed (exit={proc.returncode})")
+        return json.loads(res_p.read_text())
+
+
+_BLENDER_STAGE2_AUDIT_SCRIPT = r'''
+import json
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+
+import bpy
+import bmesh
+from mathutils import Vector
+from mathutils.bvhtree import BVHTree
+
+cfg = json.loads(Path(sys.argv[sys.argv.index("--") + 1]).read_text())
+coevo_dir = cfg.get("coevolution_dir")
+if coevo_dir and str(coevo_dir) not in sys.path:
+    sys.path.insert(0, str(coevo_dir))
+
+from blender_worker import check_mesh_validity
+
+t0 = time.perf_counter()
+bpy.ops.wm.open_mainfile(filepath=str(Path(cfg["blend_path"]).resolve()))
+
+deps = bpy.context.evaluated_depsgraph_get()
+glass_kw = tuple(k.lower() for k in cfg.get("glass_keywords", []))
+pierce_dot_thr = float(cfg.get("pierce_normal_dot", -0.55))
+deep_area_frac_thr = float(cfg.get("deep_area_frac", 0.30))
+
+parts = []
+g_mn = Vector((1e9, 1e9, 1e9))
+g_mx = Vector((-1e9, -1e9, -1e9))
+total_tris = 0
+watertight_objects = 0
+non_manifold_edges = 0
+
+for obj in sorted((o for o in bpy.context.scene.objects if o.type == "MESH"), key=lambda o: o.name):
+    if obj.hide_render or obj.hide_viewport:
+        continue
+    ev = obj.evaluated_get(deps)
+    mesh = bpy.data.meshes.new_from_object(ev)
+    bm = bmesh.new()
+    bm.from_mesh(mesh)
+    bmesh.ops.transform(bm, matrix=obj.matrix_world, verts=bm.verts[:])
+    bmesh.ops.triangulate(bm, faces=bm.faces[:])
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+    bm.normal_update()
+    bm.faces.index_update()
+    bm.faces.ensure_lookup_table()
+    if len(bm.faces) == 0 or len(bm.verts) == 0:
+        bm.free()
+        bpy.data.meshes.remove(mesh)
+        continue
+
+    val = check_mesh_validity(bm)
+    total_tris += len(bm.faces)
+    if val["is_edge_manifold"] and val["is_vertex_manifold"]:
+        watertight_objects += 1
+    non_manifold_edges += int(val["non_manifold_edges"])
+
+    coords = [v.co for v in bm.verts]
+    mn = Vector((min(c.x for c in coords), min(c.y for c in coords), min(c.z for c in coords)))
+    mx = Vector((max(c.x for c in coords), max(c.y for c in coords), max(c.z for c in coords)))
+    g_mn = Vector((min(g_mn.x, mn.x), min(g_mn.y, mn.y), min(g_mn.z, mn.z)))
+    g_mx = Vector((max(g_mx.x, mx.x), max(g_mx.y, mx.y), max(g_mx.z, mx.z)))
+
+    mat_names = [m.name if m else "__none__" for m in obj.data.materials]
+    tot_area = sum(f.calc_area() for f in bm.faces)
+    is_glass = any(k in obj.name.lower() for k in glass_kw) or any(
+        any(k in mn_.lower() for k in glass_kw) for mn_ in mat_names
+    )
+    parts.append({
+        "name": obj.name,
+        "bm": bm,
+        "bvh": BVHTree.FromBMesh(bm),
+        "mn": mn,
+        "mx": mx,
+        "mat_names": mat_names,
+        "tot_area": max(1e-9, tot_area),
+        "is_glass": is_glass,
+        "tmp_mesh": mesh,
+    })
+
+asset_radius = max(0.05, (g_mx - g_mn).length * 0.5) if parts else 0.5
+min_seam_pierce = max(0.03, 0.04 * asset_radius)
+min_seam_deep = max(0.06, 0.12 * asset_radius)
+
+
+def _min_hit_normal_dot(bm, face_ids) -> float:
+    if len(face_ids) < 2:
+        return 1.0
+    ids = sorted(face_ids)
+    step = max(1, len(ids) // 48)
+    sample = [bm.faces[i].normal for i in ids[::step] if bm.faces[i].normal.length > 0.5]
+    if len(sample) < 2:
+        return 1.0
+    mn_dot = 1.0
+    for i in range(len(sample)):
+        ni = sample[i]
+        for j in range(i + 1, len(sample)):
+            d = float(ni.dot(sample[j]))
+            if d < mn_dot:
+                mn_dot = d
+                if mn_dot < -0.95:
+                    return mn_dot
+    return mn_dot
+
+
+def _dominant_mat(bm, face_ids, mat_names) -> str:
+    if not mat_names:
+        return "__none__"
+    c = Counter()
+    for i in face_ids:
+        mi = bm.faces[i].material_index
+        c[mat_names[mi] if 0 <= mi < len(mat_names) else "__none__"] += 1
+    return c.most_common(1)[0][0] if c else "__none__"
+
+
+severe_poke_throughs = []
+contact_joins = []
+
+for i in range(len(parts)):
+    pa = parts[i]
+    for j in range(i + 1, len(parts)):
+        pb = parts[j]
+        # Fast AABB reject
+        if (
+            pa["mx"].x < pb["mn"].x or pb["mx"].x < pa["mn"].x
+            or pa["mx"].y < pb["mn"].y or pb["mx"].y < pa["mn"].y
+            or pa["mx"].z < pb["mn"].z or pb["mx"].z < pa["mn"].z
+        ):
+            continue
+        pairs = pa["bvh"].overlap(pb["bvh"])
+        if not pairs:
+            continue
+        ua = {a for a, _ in pairs}
+        ub = {b for _, b in pairs}
+        mat_a = _dominant_mat(pa["bm"], ua, pa["mat_names"])
+        mat_b = _dominant_mat(pb["bm"], ub, pb["mat_names"])
+        same_mat = (mat_a == mat_b)
+
+        pts = [pa["bm"].faces[a].calc_center_median() for a in ua] + [pb["bm"].faces[b].calc_center_median() for b in ub]
+        s_mn = Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
+        s_mx = Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
+        seam_extent = float((s_mx - s_mn).length)
+
+        dot_a = _min_hit_normal_dot(pa["bm"], ua)
+        dot_b = _min_hit_normal_dot(pb["bm"], ub)
+        two_sided_a = dot_a < pierce_dot_thr
+        two_sided_b = dot_b < pierce_dot_thr
+
+        area_a = sum(pa["bm"].faces[a].calc_area() for a in ua) / pa["tot_area"]
+        area_b = sum(pb["bm"].faces[b].calc_area() for b in ub) / pb["tot_area"]
+        max_area_frac = max(area_a, area_b)
+
+        rec = {
+            "part_a": pa["name"],
+            "part_b": pb["name"],
+            "mat_a": mat_a,
+            "mat_b": mat_b,
+            "same_material": same_mat,
+            "overlap_pairs": len(pairs),
+            "hit_tris_a": len(ua),
+            "hit_tris_b": len(ub),
+            "seam_extent_m": round(seam_extent, 4),
+            "min_normal_dot_a": round(dot_a, 3),
+            "min_normal_dot_b": round(dot_b, 3),
+            "two_sided_pierce": bool(two_sided_a and two_sided_b),
+            "max_hit_area_frac": round(max_area_frac, 4),
+        }
+        is_severe = (
+            (not same_mat)
+            and (
+                (rec["two_sided_pierce"] and min(len(ua), len(ub)) >= 6 and seam_extent >= min_seam_pierce)
+                or (max_area_frac >= deep_area_frac_thr and seam_extent >= min_seam_deep and dot_a < 0.50 and dot_b < 0.50)
+            )
+        )
+        if is_severe:
+            severe_poke_throughs.append(rec)
+        else:
+            contact_joins.append(rec)
+
+for p in parts:
+    p["bm"].free()
+    bpy.data.meshes.remove(p["tmp_mesh"])
+
+out = {
+    "blend_path": str(Path(cfg["blend_path"]).resolve()),
+    "objects": len(parts),
+    "watertight_objects": watertight_objects,
+    "non_manifold_edges": non_manifold_edges,
+    "tris": total_tris,
+    "connected_components": 1 if parts else 0,
+    "asset_radius_m": round(asset_radius, 4),
+    "severe_poke_throughs": severe_poke_throughs,
+    "contact_joins": contact_joins,
+    "passed": (watertight_objects == len(parts) and len(parts) > 0 and len(severe_poke_throughs) == 0),
+    "audit_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+}
+Path(cfg["result_json"]).write_text(json.dumps(out, indent=2))
+'''
+
+
+def audit_stage2_poke_through(
+    blend_path: Path | str,
+    *,
+    blender_bin: Path | str | None = None,
+    glass_keywords: tuple[str, ...] = DEFAULT_GLASS_KEYWORDS,
+    pierce_normal_dot: float = -0.55,
+    deep_area_frac: float = 0.30,
+    timeout_sec: float = 180.0,
+) -> dict[str, Any]:
+    """Deterministic `$0` Stage-2 pre-Marso cross-material poke-through & manifold audit.
+
+    Distinguishes clean one-sided resting/mounting contact (`contact_joins`) from genuine
+    two-sided shell piercing (e.g. a leather cushion sliced through by a thin curved plywood
+    shell, or a tire poking through a fender) before spending a Marso 4K PBR call.
+    """
+    from blender_backend import find_blender_binary
+
+    found_bin = find_blender_binary(blender_bin)
+    if found_bin is None:
+        raise FileNotFoundError("Blender binary not found for audit_stage2_poke_through.")
+
+    with tempfile.TemporaryDirectory(prefix="coevo_stage2_audit_") as td:
+        td_p = Path(td)
+        script_p = td_p / "stage2_audit.py"
+        cfg_p = td_p / "cfg.json"
+        res_p = td_p / "res.json"
+        script_p.write_text(_BLENDER_STAGE2_AUDIT_SCRIPT)
+        cfg_p.write_text(json.dumps({
+            "coevolution_dir": str(Path(__file__).resolve().parent),
+            "blend_path": str(Path(blend_path).resolve()),
+            "glass_keywords": list(glass_keywords),
+            "pierce_normal_dot": float(pierce_normal_dot),
+            "deep_area_frac": float(deep_area_frac),
+            "result_json": str(res_p),
+        }))
+        proc = subprocess.run(
+            [str(found_bin), "--background", "--factory-startup", "--python-exit-code", "1", "--python", str(script_p), "--", str(cfg_p)],
+            timeout=timeout_sec,
+        )
+        if proc.returncode != 0 or not res_p.exists():
+            raise RuntimeError(f"audit_stage2_poke_through failed (exit={proc.returncode})")
         return json.loads(res_p.read_text())

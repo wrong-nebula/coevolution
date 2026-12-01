@@ -69,6 +69,9 @@ To embed InstanceRecon N=4 coloring + TSDF carving inside another Python project
 ### D. Stage 3 Blender 5.x → Marso 4K PBR Handoff & `$0` Guard Verification
 Given a watertight Stage 2 `.blend` asset (with optional `Glass` collection):
 ```bash
+# 0. $0 Stage-2 watertight + cross-material poke-through gate
+python3 coevolution/cli.py stage2-audit --blend <stage2.blend> --max-poke-throughs 0
+
 # 1. $0 local preflight (interior culling + xatlas_dual_vis + 2K semantic & PBR mask bake)
 python3 coevolution/cli.py marso-handoff \
   --blend <stage2.blend> --out-dir <out_dir>/stage3_4k \

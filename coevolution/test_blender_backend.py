@@ -786,6 +786,87 @@ def test_post_marso_material_drift_verifier_and_cli(tmp_path: Path):
     assert (stage3 / "marso_roughness.png").is_file()
     assert (stage3 / "marso_qa_report.json").is_file()
 
+    # 4. Verify mask-normalized low-pass filtering has ZERO gutter/cross-class bleed on narrow metal islands
+    # Narrow 8px chrome spoke (M=0.95, R=0.16) surrounded by 4px empty black UV gutter + wide matte rubber (M=0.0, R=0.90)
+    sem_m2 = np.zeros((128, 128), dtype=np.float32)
+    sem_r2 = np.full((128, 128), 0.90, dtype=np.float32)
+    valid2 = np.ones((128, 128), dtype=bool)
+    valid2[56:72, :] = False  # empty UV gutter
+    valid2[60:68, 20:108] = True  # narrow 8px chrome spoke inside the gutter
+    sem_m2[60:68, 20:108] = 0.95
+    sem_r2[60:68, 20:108] = 0.16
+    # Marso already got the spoke right (M=0.92, R=0.18) and rubber right (M=0.02, R=0.88), gutter=0.0
+    mar_m2 = np.full((128, 128), 0.02, dtype=np.float32)
+    mar_r2 = np.full((128, 128), 0.88, dtype=np.float32)
+    mar_m2[~valid2] = 0.0
+    mar_r2[~valid2] = 0.0
+    mar_m2[60:68, 20:108] = 0.92
+    mar_r2[60:68, 20:108] = 0.18
+    out_m2, out_r2, st2 = apply_semantic_pbr_guard(sem_m2, sem_r2, mar_m2, mar_r2, valid_mask=valid2)
+    assert st2["metal_collapse_pct"] == 0.0
+    assert st2["metal_bleed_pct"] == 0.0
+    assert st2["matte_gloss_drift_pct"] == 0.0
+    assert st2["gloss_chalk_drift_pct"] == 0.0
+    assert float(np.abs(out_m2[60:68, 20:108] - 0.92).mean()) < 0.002
+
+
+@pytest.mark.skipif(not HAS_BLENDER, reason="Blender binary not installed")
+def test_stage2_cross_material_poke_through_gate(tmp_path: Path):
+    """Verify audit_stage2_poke_through catches two-sided shell piercing while passing clean one-sided resting contacts."""
+    from cli import build_parser
+    from marso_handoff import audit_stage2_poke_through, evaluate_handoff_readiness
+
+    parser = build_parser()
+    a = parser.parse_args(["stage2-audit", "--blend", "in.blend", "--max-poke-throughs", "0"])
+    assert a.command == "stage2-audit" and a.max_poke_throughs == 0
+
+    mats = {
+        "walnut_shell": {"rgba": [0.22, 0.10, 0.04, 1.0], "metallic": 0.0, "roughness": 0.42},
+        "cognac_leather": {"rgba": [0.52, 0.22, 0.08, 1.0], "metallic": 0.0, "roughness": 0.48},
+        "rubber_mount": {"rgba": [0.08, 0.08, 0.08, 1.0], "metallic": 0.0, "roughness": 0.90},
+    }
+
+    # Case A: Clean resting contact — cushion sits cleanly on top (+Z) of thin walnut shell, cylinder mount touches rear (-Z)
+    with BlenderManifoldBackend() as bk:
+        bk.build_scene(
+            materials=mats,
+            parts=[
+                {"id": "walnut_panel", "shape": "beveled_box", "extents": [0.80, 0.60, 0.03], "center": [0.0, 0.0, 0.50], "material": "walnut_shell"},
+                {"id": "clean_cushion", "shape": "beveled_box", "extents": [0.50, 0.40, 0.10], "center": [0.0, 0.0, 0.562], "material": "cognac_leather"},
+                {"id": "clean_mount", "shape": "cylinder", "radius": 0.03, "height": 0.06, "segments": 16, "center": [0.0, 0.0, 0.458], "material": "rubber_mount"},
+            ],
+        )
+        clean_blend = tmp_path / "clean_stage2.blend"
+        bk.save_snapshot(clean_blend)
+
+    clean_audit = audit_stage2_poke_through(clean_blend)
+    assert clean_audit["passed"] is True
+    assert len(clean_audit["severe_poke_throughs"]) == 0
+    r_clean = evaluate_handoff_readiness(clean_audit, min_objects=1, min_tris=10, max_poke_throughs=0)
+    assert r_clean.ready is True
+
+    # Case B: Severe poke-through — leather armrest pierces CLEAN THROUGH both sides of the thin walnut shell!
+    with BlenderManifoldBackend() as bk:
+        bk.build_scene(
+            materials=mats,
+            parts=[
+                {"id": "walnut_panel", "shape": "beveled_box", "extents": [0.80, 0.60, 0.03], "center": [0.0, 0.0, 0.50], "material": "walnut_shell"},
+                {"id": "piercing_armrest", "shape": "beveled_box", "extents": [0.22, 0.36, 0.14], "center": [0.10, 0.0, 0.50], "material": "cognac_leather"},
+            ],
+        )
+        bad_blend = tmp_path / "pierced_stage2.blend"
+        bk.save_snapshot(bad_blend)
+
+    bad_audit = audit_stage2_poke_through(bad_blend)
+    assert bad_audit["passed"] is False
+    assert len(bad_audit["severe_poke_throughs"]) == 1
+    pt = bad_audit["severe_poke_throughs"][0]
+    assert pt["two_sided_pierce"] is True
+    assert {pt["part_a"], pt["part_b"]} == {"walnut_panel", "piercing_armrest"}
+    r_bad = evaluate_handoff_readiness(bad_audit, min_objects=1, min_tris=10, max_poke_throughs=0)
+    assert r_bad.ready is False
+    assert any("poke-through" in reason for reason in r_bad.reasons)
+
 
 @pytest.mark.skipif(not HAS_BLENDER, reason="Blender binary not installed")
 def test_gtr_mesh_dual_split_xatlas_generalization_unseen_geometries(tmp_path: Path):
