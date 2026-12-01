@@ -547,6 +547,32 @@ def test_universal_semantic_albedo_drift_guard():
     assert float(np.abs(out[256:, :256] - mar[256:, :256]).mean()) < 0.002
     assert float(np.abs(out[256:, 256:] - mar[256:, 256:]).mean()) < 0.002
 
+    # Modes 3 & 4: Collapsed mid-tone FDE color -> dark charcoal, and spurious orange spot on neutral black steel
+    sem2 = np.zeros((128, 128, 3), dtype=np.float32)
+    mar2 = np.zeros((128, 128, 3), dtype=np.float32)
+    # Left half: FDE cerakote (0.56, 0.50, 0.43) mistakenly collapsed to charcoal grey (0.24, 0.24, 0.23) + grain
+    sem2[:, :64] = [0.56, 0.50, 0.43]
+    mar2[:, :64] = np.clip(np.array([0.24, 0.24, 0.23], dtype=np.float32) + rng.normal(0.0, 0.02, (128, 64, 1)), 0.0, 1.0)
+    # Right half: Matte black anodized aluminum (0.24, 0.24, 0.25) with a spurious bright orange hallucination spot
+    # AND a clean silver metallic edge highlight (achromatic -> must survive!)
+    sem2[:, 64:] = [0.24, 0.24, 0.25]
+    mar2[:, 64:] = [0.22, 0.22, 0.23]
+    mar2[30:55, 75:100] = [0.78, 0.38, 0.12]  # spurious orange/rust spot
+    mar2[92:95, 70:120] = [0.48, 0.48, 0.49]  # clean achromatic silver metallic edge wear (3px bevel)
+
+    out2, stats2 = apply_semantic_albedo_guard(sem2, mar2)
+    assert stats2["collapsed_color_pct"] > 40.0
+    assert stats2["chroma_bleed_pct"] > 2.0
+    # Collapsed FDE restored to warm FDE luminance (> 0.38) & warmth (R-B > 0.07)
+    fde_out = out2[:, :64]
+    assert float((0.299 * fde_out[..., 0] + 0.587 * fde_out[..., 1] + 0.114 * fde_out[..., 2]).mean()) > 0.38
+    assert float((fde_out[..., 0] - fde_out[..., 2]).mean()) > 0.07
+    # Spurious orange spot chroma crushed (< 0.08), while achromatic metallic highlight luminance stays crisp (> 0.44)
+    spot = out2[30:55, 75:100]
+    assert float((spot.max(axis=-1) - spot.min(axis=-1)).mean()) < 0.08
+    edge = out2[92:95, 70:120]
+    assert float(edge.mean()) > 0.44
+
 
 @pytest.mark.skipif(not HAS_BLENDER, reason="Blender binary not installed")
 def test_gtr_mesh_dual_split_xatlas_generalization_unseen_geometries(tmp_path: Path):

@@ -59,7 +59,7 @@ def apply_semantic_albedo_guard(
     max_blend: float = 0.88,
     target_gain: float = 0.82,
 ) -> tuple[np.ndarray, dict[str, Any]]:
-    """Universal, asset-agnostic Semantic Albedo Drift Guard (pure NumPy, sRGB [0, 1]).
+    """Universal, asset-agnostic 4-Mode Semantic Albedo Drift Guard (pure NumPy, sRGB [0, 1]).
 
     Compares Marso's multiview albedo against the Stage-2 semantic material-zone atlas
     (`coevo_basecolor_atlas.png`) and selectively corrects only severe projection drift:
@@ -67,6 +67,12 @@ def apply_semantic_albedo_guard(
          and local Marso luminance jumped by `> bright_drift_thresh`).
       2. Medium-warm wood/timber surfaces bleached to pale grey-white on upward planes
          (`warm_chroma_min < sem_R - sem_B < 0.32` and local warmth dropped by `> desat_thresh`).
+      3. Colored/warm mid-tone materials (e.g. FDE cerakote, terracotta, painted hulls) collapsed
+         into dark charcoal/black (`sem_chr >= 0.08`, `sem_lum >= 0.36` with severe luminance
+         drop AND chroma loss).
+      4. Spurious chromatic hallucinations & projection bleed on neutral/achromatic surfaces
+         (e.g. orange/rust/tan spots on matte black anodized metal, polymer, rubber, or steel):
+         neutralizes spurious chroma while preserving achromatic metallic edge wear & micro-grain.
 
     Preserves Marso's high-frequency 4K surface grain & pores via additive luminance detail
     transfer while leaving well-matched surfaces untouched.
@@ -83,6 +89,8 @@ def apply_semantic_albedo_guard(
 
     sem_lum = 0.299 * sem[..., 0] + 0.587 * sem[..., 1] + 0.114 * sem[..., 2]
     mar_lum = 0.299 * mar[..., 0] + 0.587 * mar[..., 1] + 0.114 * mar[..., 2]
+    sem_chr = sem.max(axis=-1) - sem.min(axis=-1)
+    mar_chr = mar.max(axis=-1) - mar.min(axis=-1)
     valid_uv = sem_lum > 0.015
 
     # Resolution-invariant low-pass radius (~8px at 1024px, ~32px at 4096px)
@@ -112,9 +120,46 @@ def apply_semantic_albedo_guard(
         * is_wood_like.astype(np.float32)
     )
 
-    w = np.clip(np.maximum(w_dark, w_bleach), 0.0, max_blend)
+    # Case 3: Colored/warm mid-tone material collapsed into dark charcoal/grey
+    mar_chr_lf = _box_mean_2d(mar_chr, radius=radius)
+    is_colored_mid = valid_uv & (sem_chr >= 0.08) & (sem_lum >= 0.36) & (sem_lum <= 0.78)
+    lum_drop = sem_lum - local_lum
+    chr_loss = sem_chr - mar_chr_lf
+    w_collapse = (
+        np.clip((lum_drop - 0.12) / 0.12, 0.0, 1.0)
+        * np.clip((chr_loss - 0.04) / 0.06, 0.0, 1.0)
+        * is_colored_mid.astype(np.float32)
+    )
+
+    # Case 4: Spurious chromatic hallucination / projection bleed on neutral/achromatic surfaces
+    # Preserves achromatic metallic edge wear (low chroma) while removing bright orange/rust/tan spots
+    is_neutral = valid_uv & (sem_chr <= 0.06)
+    w_chroma_bleed = (
+        np.clip((mar_chr - sem_chr - 0.055) / 0.065, 0.0, 1.0)
+        * is_neutral.astype(np.float32)
+    )
+
+    # First neutralize spurious chroma bleed on neutral surfaces (preserving luminance micro-detail!)
+    if float(w_chroma_bleed.max()) > 0.01:
+        sem_tint = sem / np.maximum(sem_lum[..., None], 0.08)
+        # If the chromatic bleed also spiked brightness on a dark neutral surface, pull luminance back too
+        bleed_lum = np.where(
+            (sem_lum < dark_sem_thresh) & (mar_lum > sem_lum + 0.08),
+            sem_lum * target_gain + mar_hf * 0.65,
+            mar_lum,
+        )
+        neutral_rgb = np.clip(bleed_lum[..., None] * sem_tint, 0.0, 1.0)
+        wc = np.clip(w_chroma_bleed, 0.0, 0.94)[..., None]
+        mar_clean = np.clip(mar * (1.0 - wc) + neutral_rgb * wc, 0.0, 1.0)
+    else:
+        mar_clean = mar
+
+    # Blend Cases 1, 2, 3 toward semantic target with additive 4K high-frequency detail transfer
+    w_recolor = np.clip(np.maximum(np.maximum(w_dark, w_bleach), w_collapse), 0.0, max_blend)
     crevice_keep = np.clip((local_lum - 0.05) / 0.12, 0.30, 1.0)
-    w_eff = (w * crevice_keep)[..., None]
+    # Keep full strength for Case 3 collapse so collapsed FDE/painted parts restore evenly
+    w_eff_scalar = np.maximum(np.maximum(w_dark, w_bleach) * crevice_keep, w_collapse * np.clip((local_lum - 0.02) / 0.06, 0.55, 1.0))
+    w_eff = np.clip(w_eff_scalar, 0.0, max_blend)[..., None]
 
     base_target = sem * target_gain
     base_lum = np.maximum(
@@ -124,11 +169,14 @@ def apply_semantic_albedo_guard(
     hf_scale = np.clip(base_lum / np.maximum(local_lum, 0.12), 0.55, 1.15)
     target_rgb = np.clip(base_target + (mar_hf * hf_scale)[..., None], 0.0, 1.0)
 
-    out = np.clip(mar * (1.0 - w_eff) + target_rgb * w_eff, 0.0, 1.0).astype(np.float32)
+    out = np.clip(mar_clean * (1.0 - w_eff) + target_rgb * w_eff, 0.0, 1.0).astype(np.float32)
+    any_mod = np.maximum(w_recolor, w_chroma_bleed) > 0.05
     stats = {
-        "modified_pixel_pct": round(float((w > 0.05).mean() * 100.0), 2),
+        "modified_pixel_pct": round(float(any_mod.mean() * 100.0), 2),
         "dark_recess_pct": round(float((w_dark > 0.05).mean() * 100.0), 2),
         "bleached_warm_pct": round(float((w_bleach > 0.05).mean() * 100.0), 2),
+        "collapsed_color_pct": round(float((w_collapse > 0.05).mean() * 100.0), 2),
+        "chroma_bleed_pct": round(float((w_chroma_bleed > 0.05).mean() * 100.0), 2),
         "mean_abs_delta": round(float(np.abs(out - mar).mean()), 5),
     }
     return out, stats
@@ -1484,8 +1532,18 @@ def main():
                 mar_im.save()
                 bpy.data.images.remove(sem_im)
                 bpy.data.images.remove(mar_im)
-                albedo_node.image.filepath = str(albedo_dst)
-                albedo_node.image.reload()
+                # Marso packs its downloaded textures into the .blend; calling .reload() on a
+                # packed image silently ignores disk edits unless we replace/unpack it first!
+                old_im = albedo_node.image
+                old_cs = old_im.colorspace_settings.name if hasattr(old_im, "colorspace_settings") else "sRGB"
+                guarded_im = bpy.data.images.load(str(albedo_dst), check_existing=False)
+                guarded_im.name = "marso_albedo_guarded"
+                try:
+                    guarded_im.colorspace_settings.name = old_cs
+                except Exception:
+                    pass
+                guarded_im.pack()
+                albedo_node.image = guarded_im
                 g_stats["raw_albedo_png"] = str(raw_copy)
                 albedo_guard_stats = g_stats
             except Exception as exc:
