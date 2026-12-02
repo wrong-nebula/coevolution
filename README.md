@@ -82,7 +82,7 @@ Across subsequent generations, painted ornament is promoted into real 3D geometr
 | **Sub-Meter Prop** | Tactical Modern Carbine | `full_sphere` | — | `54.5%` (`5,323 px/m`) | `0.999` | `0` |
 | **Vehicle** | 1980s Group B Rally Coupe | `full_sphere` | `6,209` tris (`5.35%`) | `59.4%` (`487 px/m`) | `0.999` | `0` |
 | **Curved SDS Furniture** | Molded-Walnut Lounge Chair | `full_sphere` | `7.01%` area | `67.5%` (`1,932 px/m`) | `1.000` | `0` |
-| **Real Street-View TSDF** | NYPL Facade (`77.9 m`, 1440px) | `ground_overhang` | `0` *(open shell preserved)* | `58.0%` (`49.7 px/m`) | `1.000` | `7 / 42k` (`0.017%`) |
+| **Real Street-View TSDF** | NYPL Facade (`74.6 m`, 1440px `v5` `splat-to-marso` watertight) | `ground_overhang` | `0` *(watertight, `0` NM edges)* | `58.6%` (`41.9 px/m`, colored atlas) | `1.003` | **`0 / 50k` (`0.000%`)** |
 | **Real Street-View TSDF** | Flatiron Wedge (`93.6 m`, `splat-to-marso` watertight) | `ground_overhang` | `1` *(watertight, `0` NM edges)* | `54.4%` (`20.3 px/m`, colored atlas) | `1.003` | **`3 / 50k` (`0.006%`)** |
 
 ---
@@ -178,7 +178,8 @@ Across **130+ Karpathy-style Colab GPU autoresearch experiments** spanning **6 t
 
 | Track | Preset / Champion | Primary Blind Geometry | Blind Photometry / Topology | Footprint / Cohesion |
 | --- | --- | --- | --- | --- |
-| **1440px + SegFormer-B2 (NYPL L4)** | **`metric_lidar_v3_perceptual`** + `pareto_v1` | **`0.621 m` blind LiDAR (`-29.3 cm` vs 15k base, `-1.6 cm` vs `v2`)** | **`16.04 dB` PSNR (`+0.38 dB` vs `v2`), `-0.0203` LPIPS vs `v2`** | **`-24.3%` MB (`3.43 MB`), `92.1%` TSDF mesh** |
+| **1440px + SegFormer-B2 (NYPL L4 12k)** | **`metric_lidar_v5`** + **`pareto_v2`** *(+ optional Train-LiDAR Sim3)* | **`0.622 m` blind LiDAR (`0.501 m` w/ Sim3, `-41.3 cm`), `1.606 m` p90** | **`16.49 dB` PSNR (`+0.39 dB` vs 12k base, `+0.45 dB` vs `v3`), `0.2994` LPIPS** | **`-24.7%` MB (`3.41 MB`), `-9.9%` WT (`0.263`), `92.4%` colored TSDF** |
+| **1440px + SegFormer-B2 (NYPL L4 7.5k)** | `metric_lidar_v3_perceptual` + `pareto_v1` | `0.621 m` blind LiDAR (`-29.3 cm` vs base, `-1.6 cm` vs `v2`) | `16.04 dB` PSNR (`+0.38 dB` vs `v2`), `-0.0203` LPIPS vs `v2` | `-24.3%` MB (`3.43 MB`), `92.1%` TSDF mesh |
 | **Track #8 (4-Unseen 5.5k)** | **`metric_lidar_v5`** *(default verified across 8 NYC LMs)* | **`0.919 m` unseen splat · `0.739 m` v1 / `0.811 m` v2 mesh** | `11.59 dB` PSNR · `0.5238` LPIPS · `64.2%` cov (`bila648` optional: `-0.0054` LPIPS, `-2.8 cm` mesh, `+4.2 cm` splat) | **`81.1%` v2 main comp (`+7.6%` over v1 across all 4 unseen topologies)** |
 | **Track #7-b (4-LM Verified)** | **`metric_lidar_v5`** *(default, `v4` + 3-scale MS-SSIM)* | **`+1.61` raw / `+0.54` clean Pareto** · `-1.35 cm` clean p50 (`-8.3 cm` Gug), **`-11.1 cm` raw / `-8.8 cm` clean p90** | **`+0.105 dB` raw / `+0.062 dB` clean PSNR**, **`+1.16%` cov** | **`+9.0%` TSDF main comp (`76.5%` v1 / `78.7%` v2; Gug `+27.5%` v1)** |
 | **Track #7 (4-LM Verified)** | **`metric_lidar_v4_perceptual`** + `pareto_v2` *(on `v4`)* | **`+1.41` raw / `+2.73` clean Pareto** · `0.386 m` Flatiron / `0.325 m` Haughwout mesh | **`+0.126 dB` PSNR (`+0.321 dB` Flatiron), `-0.0047` LPIPS**, `+0.95%` cov | **`-1.8%` clean WT (`0.310`)**, `v5` stays geometry/mesh default |
