@@ -124,3 +124,68 @@ def test_splat_train_recipes_and_guardrails(tmp_path: Path):
     assert data["recipe"]["max_sh_deg"] == 0
     assert data["recipe"]["depth_both"] is True
     assert data["warnings"] == []
+
+
+def test_splat_mesh_tsdf_extraction_and_cli(tmp_path: Path):
+    """Verify Track #3 TSDF->Marching Cubes mesh extraction recovers an exact synthetic planar wall & exports OBJ."""
+    from cli import main as cli_main
+    from splat_mesh_extract import MESH_EXTRACT_PRESETS, extract_mesh_from_depth_npz, filter_small_components
+
+    # Synthetic front-facing pinhole rig looking at a vertical wall at y = 0.0 (x in [-1.5, 1.5], z in [0.0, 2.5])
+    H, W = 64, 64
+    fx = fy = 70.0
+    cx, cy = W / 2.0, H / 2.0
+    K = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float32)
+
+    w2cs, Ks, z_meds, alphas, cos_views = [], [], [], [], []
+    # OpenCV camera: +X right, +Y down, +Z forward (toward +Y world wall at y = 0 from camera at y = -4.0)
+    R_w2c = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+    for cam_x in (-1.2, -0.4, 0.4, 1.2):
+        cam_pos = np.array([cam_x, -4.0, 1.25], dtype=np.float32)
+        w2c = np.eye(4, dtype=np.float32)
+        w2c[:3, :3] = R_w2c
+        w2c[:3, 3] = -R_w2c @ cam_pos
+        # Exact constant depth = 4.0 m to wall plane y = 0.0
+        z_med = np.full((H, W), 4.0, dtype=np.float32)
+        alpha = np.full((H, W), 0.95, dtype=np.float32)
+        cos_v = np.full((H, W), 0.98, dtype=np.float32)
+        w2cs.append(w2c)
+        Ks.append(K)
+        z_meds.append(z_med)
+        alphas.append(alpha)
+        cos_views.append(cos_v)
+
+    npz_path = tmp_path / "synth_depth.npz"
+    np.savez_compressed(
+        npz_path,
+        w2c=np.stack(w2cs, axis=0),
+        K=np.stack(Ks, axis=0),
+        z_med=np.stack(z_meds, axis=0),
+        alpha=np.stack(alphas, axis=0),
+        cos_view=np.stack(cos_views, axis=0),
+        roi_min=np.array([-1.6, -1.0, 0.0], dtype=np.float32),
+        roi_max=np.array([1.6, 1.0, 2.5], dtype=np.float32),
+    )
+
+    out_obj = tmp_path / "wall.obj"
+    stats = extract_mesh_from_depth_npz(npz_path, out_obj=out_obj, preset="cohesive_wide_v1", voxel_size=0.15)
+    assert out_obj.is_file()
+    assert stats["n_faces"] > 50
+    assert stats["main_comp_pct"] >= 95.0
+
+    # Parse extracted OBJ vertices and verify wall plane y ~ 0.0 within 1/3 voxel (< 0.05 m)!
+    ys = [float(line.split()[2]) for line in out_obj.read_text().splitlines() if line.startswith("v ")]
+    assert len(ys) == stats["n_verts"]
+    assert float(np.median(np.abs(ys))) < 0.05
+
+    # Verify precision_cos_v1 preset and CLI --list
+    stats_cos = extract_mesh_from_depth_npz(npz_path, preset="precision_cos_v1", voxel_size=0.15)
+    assert stats_cos["n_faces"] > 50
+    assert set(MESH_EXTRACT_PRESETS) >= {"cohesive_wide_v1", "balanced_clean_v1", "precision_cos_v1", "baseline_tsdf"}
+    assert cli_main(["splat-mesh", "--list"]) == 0
+
+    # Verify small-component floater filter drops a tiny isolated triangle island
+    v_big = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0], [9, 9, 9], [9.1, 9, 9], [9, 9.1, 9]], dtype=np.float32)
+    f_big = np.array([[0, 1, 2], [1, 3, 2]] * 25 + [[4, 5, 6]], dtype=np.int32)
+    v_f, f_f, n_c, m_f = filter_small_components(v_big, f_big, min_rel_frac=0.10, min_faces_floor=5)
+    assert n_c == 1 and m_f == 1.0 and len(f_f) == 50 and len(v_f) == 4

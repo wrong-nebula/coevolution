@@ -123,9 +123,10 @@ TRAIN_PRESETS: dict[str, Splat2DGSTrainRecipe] = {
     "metric_lidar_v1": Splat2DGSTrainRecipe(
         name="metric_lidar_v1",
         description=(
-            "5,500-step verified Colab GPU champion (T05/T20, +60.77 Pareto gain): dual expected+median "
-            "80%-train-LiDAR depth supervision (-53.3% / -168.6 cm blind LiDAR p50, +0.42 dB blind PSNR, "
-            "+4.49% coverage). Pair with `splat-clean --preset pareto_v1` to tighten wall thickness."
+            "12,000-step L4 + 5,500-step T4 verified Colab GPU champion (T05/T20/V1, +62.04 raw / +68.34 "
+            "with `splat-clean pareto_v1`): dual expected+median 80%-train-LiDAR depth supervision "
+            "(-140.9 cm / -46.4% blind LiDAR p50, +0.43 dB blind PSNR, -0.0025 LPIPS at 12k steps; "
+            "+splat-clean gives -136.4 cm LiDAR, -9.8% wall thickness, -31.5% quantized MB)."
         ),
         w_depth=0.16,
         depth_beta=0.12,

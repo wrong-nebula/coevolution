@@ -154,22 +154,25 @@ python3 coevolution/cli.py splat-recipe --preset metric_lidar_v1 --out <out_dir>
 
 # $0 Colab-autoresearched 2DGS splat post-processing (-37% quantized MB, -16.9% wall thickness, +0.01 dB blind PSNR)
 python3 coevolution/cli.py splat-clean --ply <in_2dgs.ply> --out-ply <clean.ply> --out-npz <clean_q.npz> --preset pareto_v1
+
+# $0 Colab-autoresearched Track #3 2DGS -> Mesh TSDF extraction (-30.2 cm blind LiDAR p50, +27.5% main-component cohesion)
+python3 coevolution/cli.py splat-mesh --depth-npz <views_depth.npz> --out-obj <mesh.obj> --preset cohesive_wide_v1
 ```
 
 ---
 
-## 2DGS Metric Splat Training & Post-Processing (Colab GPU Autoresearch)
+## 2DGS Metric Splat Training, Post-Processing & Mesh Extraction (Colab GPU Autoresearch)
 
-Across **52 Karpathy-style Colab GPU autoresearch experiments** on in-the-wild NYC architectural landmarks (evaluated strictly on blind right-half held-out views and blind 20% spatial-block held-out LiDAR), Co-Evolution ships both the verified **training recipes** (`coevolution/splat_train_recipe.py`, `cli.py splat-recipe`) and pure-CPU `$0` **post-processor** (`coevolution/splat_postprocess.py`, `cli.py splat-clean`):
+Across **75 Karpathy-style Colab GPU autoresearch experiments** spanning 3 tracks on in-the-wild NYC architectural landmarks (evaluated strictly on blind right-half held-out views and blind 20% spatial-block held-out LiDAR), Co-Evolution ships verified **training recipes** (`coevolution/splat_train_recipe.py`), pure-CPU `$0` **post-processing** (`coevolution/splat_postprocess.py`), and pure-CPU `$0` **TSDF mesh extraction** (`coevolution/splat_mesh_extract.py`):
 
-| Track | Preset / Champion | Blind PSNR | Blind LPIPS | Blind 20% LiDAR p50 | k=30 Wall Thick. | Quantized MB |
-| --- | --- | --- | --- | --- | --- | --- |
-| **Training (5,500 steps)** | `metric_lidar_v1` *(dual expected+median depth)* | **`+0.42 dB`** | `+0.0135` | **`-168.6 cm` (`-53.3%`)** | `+15.2%` *(healed below)* | `+23.1%` |
-| **Training (2,200 steps)** | `T14_cosine_sh0lr` *(cosine + 4e-3 SH0)* | **`+0.30 dB`** | **`-0.0069`** | **`-66.8 cm`** | `+2.2%` | `+13.2%` |
-| **Training (2,200 steps)** | `T01_sh0_only` *(`max_sh_deg=0`)* | **`+0.12 dB`** | **`-0.0027`** | **`-8.1 cm`** | **`-1.3%`** | **`-19.5%`** |
-| **Post-Process (`$0` CPU)** | `pareto_v1` *(4-landmark 31-exp champion)* | **`+0.01 dB`** | `+0.0020` | `+0.0 cm` | **`-16.9%`** | **`-37.0%`** |
-
-Pairing `metric_lidar_v1` (or `metric_lidar_sh0_cosine`) during 2DGS training with `splat-clean --preset pareto_v1` at export slashes blind metric geometry error by over half while collapsing surfel wall thickness and compressed footprint back down at `$0` CPU.
+| Track | Preset / Champion | Primary Blind Geometry | Blind Photometry / Topology | Footprint / Cohesion |
+| --- | --- | --- | --- | --- |
+| **Training (12k steps L4)** | `metric_lidar_v1` *(raw)* | **`-140.9 cm` (`-46.4%`) LiDAR p50** | **`+0.43 dB` PSNR, `-0.0025` LPIPS**, `+3.1%` cov | `+0.4%` WT |
+| **E2E (12k + `splat-clean`)** | `metric_lidar_v1` + `pareto_v1` | **`-136.4 cm` LiDAR p50** (`+68.34` Pareto) | **`+0.29 dB` PSNR**, `+2.4%` cov | **`-9.8%` WT, `-31.5%` MB** |
+| **Post-Process (`$0` CPU)** | `pareto_v1` *(4-landmark 31-exp)* | `+0.0 cm` LiDAR drift | **`+0.01 dB` PSNR**, `99.2%` cov | **`-16.9%` WT, `-37.0%` MB** |
+| **Track #3 Mesh (`$0` CPU)** | `cohesive_wide_v1` *(M17, 5v trunc)* | **`-30.2 cm` blind mesh LiDAR p50** (`1.019 m`) | `NYPL 0.887 m` · `Guggenheim 1.151 m` | **`+27.5%` main comp (`78.9%`)** |
+| **Track #3 Mesh (`$0` CPU)** | `balanced_clean_v1` *(M16 strict)* | **`-3.1 cm` recall, `-9.2 cm` precision** | **`+1.0%` F1@50, `+0.3%` F1@25** | **`+6.3%` main comp** |
+| **Track #3 Mesh (`$0` CPU)** | `precision_cos_v1` *(M06 `alpha_cos`)* | **`-28.1 cm` building precision** | **`+1.9%` F1@50, `+1.0%` F1@25** | Grazing-angle filtered |
 
 ---
 

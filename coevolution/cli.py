@@ -376,6 +376,27 @@ def cmd_splat_recipe(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_splat_mesh(args: argparse.Namespace) -> int:
+    sys.path.insert(0, str(COEVO))
+    from splat_mesh_extract import MESH_AUTORESEARCH_GUARDRAILS, MESH_EXTRACT_PRESETS, extract_mesh_from_depth_npz
+
+    if args.list or not args.depth_npz:
+        out = {
+            "presets": {k: {pk: pv for pk, pv in v.items()} for k, v in MESH_EXTRACT_PRESETS.items()},
+            "guardrails": MESH_AUTORESEARCH_GUARDRAILS,
+        }
+        print(json.dumps(out, indent=2))
+        return 0
+
+    stats = extract_mesh_from_depth_npz(
+        args.depth_npz,
+        out_obj=args.out_obj or None,
+        preset=args.preset,
+    )
+    print(json.dumps(stats, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="coevolution",
@@ -517,6 +538,17 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--out", default="", help="Optional output JSON path for the training recipe")
     s.add_argument("--list", action="store_true", help="List all 2DGS training presets and guardrails")
     s.set_defaults(func=cmd_splat_recipe)
+
+    s = sub.add_parser("splat-mesh", help="Extract $0 Colab-autoresearched 2DGS -> Mesh via multi-view TSDF + Marching Cubes")
+    s.add_argument("--depth-npz", default="", help="Multi-view 2DGS depth bundle .npz (w2c, K, z_med, alpha, roi_min, roi_max)")
+    s.add_argument("--out-obj", default="", help="Optional output Wavefront .obj mesh path")
+    s.add_argument(
+        "--preset",
+        choices=["cohesive_wide_v1", "balanced_clean_v1", "precision_cos_v1", "baseline_tsdf"],
+        default="cohesive_wide_v1",
+    )
+    s.add_argument("--list", action="store_true", help="List all Track #3 mesh extraction presets and guardrails")
+    s.set_defaults(func=cmd_splat_mesh)
 
     return p
 
