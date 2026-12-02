@@ -532,7 +532,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("splat-recipe", help="Export $0 Colab-autoresearched 2DGS training recipe presets and empirical guardrails")
     s.add_argument(
         "--preset",
-        choices=["metric_lidar_v2", "metric_lidar_v1", "perceptual_cosine_sh0", "metric_lidar_sh0_cosine", "stage_a_baseline"],
+        choices=["metric_lidar_v2", "metric_lidar_v3_perceptual", "metric_lidar_v1", "perceptual_cosine_sh0", "metric_lidar_sh0_cosine", "stage_a_baseline"],
         default="metric_lidar_v2",
     )
     s.add_argument("--out", default="", help="Optional output JSON path for the training recipe")

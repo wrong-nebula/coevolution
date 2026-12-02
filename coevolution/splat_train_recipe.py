@@ -67,14 +67,20 @@ class Splat2DGSTrainRecipe:
     depth_both: bool = False
     depth_start_frac: float = 0.10
     fine_zbuf: bool = False
+    # Multi-scale & Perceptual Photometric Options (Track #6)
+    use_ms_ssim: bool = False
     # Per-Image Bilateral Appearance Grid (zero-mean centered)
     bila_lr: float = 2.0e-3
     bila_tv_w: float = 0.015
+    bila_gx: int = 8
+    bila_gy: int = 6
     bila_gl: int = 6
     bila_freeze_frac: float = 0.0
     # Densification & Regularization
     use_mcmc: bool = False
     soft_op_decay: bool = False
+    op_decay_mul: float = 0.96
+    op_decay_start_frac: float = 0.12
     grow_grad2d: float = 0.0002
     prune_opa: float = 0.02
     cap_max: int = 180_000
@@ -84,6 +90,7 @@ class Splat2DGSTrainRecipe:
     op_init: float = 0.65
     # Optimizer & LR Schedule
     lr_sched: str = "exp"
+    all_lr_tail: bool = False
     sh0_lr: float = 2.5e-3
     means_lr_mul: float = 1.0
     # Recommended post-processing companion preset (`splat_postprocess.PRESETS`)
@@ -130,6 +137,42 @@ class Splat2DGSTrainRecipe:
 
 
 TRAIN_PRESETS: dict[str, Splat2DGSTrainRecipe] = {
+    "metric_lidar_v3_perceptual": Splat2DGSTrainRecipe(
+        name="metric_lidar_v3_perceptual",
+        description=(
+            "Track #6 perceptual & SH0-compact champion (P13, +11.99 sweep Pareto / +2.60 raw Pareto "
+            "across 4 brand-new unseen NYC landmarks at 7,500 L4 steps: St. Patrick's, Dakota, Met, Federal Hall): "
+            "pure-math synthesis of gentle annealed depth (0.22->0.01, beta=0.10), all-parameter cosine LR tail, "
+            "3-scale MS-SSIM, high-luma bilagrid (6x4x8), SH0-only, and gentle opacity decay (0.98). "
+            "Beats v2 on blind LPIPS (-0.0078 unseen / -0.0141 sweep), shadow MSE ratio (-4.8%..-6.3%), "
+            "raw quantized size (-20.2%), and Track #3 TSDF mesh blind LiDAR (-2.8 cm: 0.798 m)."
+        ),
+        max_sh_deg=0,
+        dense_lidar_seed=True,
+        init_pca_normals=True,
+        w_depth=0.22,
+        depth_w_early=0.22,
+        depth_w_late=0.01,
+        depth_anneal_start=0.45,
+        depth_beta=0.10,
+        depth_gate=4.5,
+        depth_both=True,
+        depth_start_frac=0.10,
+        fine_zbuf=True,
+        use_ms_ssim=True,
+        bila_gx=6,
+        bila_gy=4,
+        bila_gl=8,
+        bila_freeze_frac=0.12,
+        bila_tv_w=0.025,
+        soft_op_decay=True,
+        op_decay_mul=0.98,
+        op_decay_start_frac=0.20,
+        cap_max=240_000,
+        all_lr_tail=True,
+        w_grad=0.0,
+        recommended_postprocess_preset="pareto_v1",
+    ),
     "metric_lidar_v2": Splat2DGSTrainRecipe(
         name="metric_lidar_v2",
         description=(
@@ -215,6 +258,7 @@ AUTORESEARCH_GUARDRAILS: dict[str, str] = {
     "keep_rob_q_conservative": "Keep rob_q >= 0.90 (0.82-0.85 lost -0.09 to -0.31 dB blind PSNR).",
     "no_unsupervised_half_res_warmup": "Do not disable LiDAR depth during 0.5x warmup (N07 caused +60.1 cm blind LiDAR drift).",
     "no_unanchored_pose_opt": "Fixed ALIKED+LightGlue poses outperformed soft SE(3) pose refinement (N08 -0.88 Pareto).",
+    "no_patch_vgg_lpips_train": "Patch VGG LPIPS training loss (P07) traded -0.17 dB PSNR; pure-math MS-SSIM + cosine LR tail beat it (-0.0141 LPIPS, +0.14 dB PSNR).",
 }
 
 

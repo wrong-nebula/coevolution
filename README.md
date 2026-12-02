@@ -163,10 +163,11 @@ python3 coevolution/cli.py splat-mesh --depth-npz <views_depth.npz> --out-obj <m
 
 ## 2DGS Metric Splat Training, Post-Processing & Mesh Extraction (Colab GPU Autoresearch)
 
-Across **92 Karpathy-style Colab GPU autoresearch experiments** spanning **4 tracks** on 4 diverse NYC architectural topologies (`nyc-guggenheim` curved rotunda, `nyc-public-library` classical facade, `nyc-flatiron-wedge` 87 m acute wedge, `nyc-haughwout` 90° cast-iron L-corner — evaluated strictly on blind right-half held-out views and blind 20% spatial-block held-out LiDAR), Co-Evolution ships verified **training recipes** (`coevolution/splat_train_recipe.py`), pure-CPU `$0` **post-processing** (`coevolution/splat_postprocess.py`), and pure-CPU `$0` **TSDF mesh extraction** (`coevolution/splat_mesh_extract.py`):
+Across **108 Karpathy-style Colab GPU autoresearch experiments** spanning **5 tracks** on **8 diverse NYC architectural topologies** (including 4 brand-new unseen landmarks: St. Patrick's Cathedral, Dakota Apartments, Met Museum, Federal Hall) (`nyc-guggenheim` curved rotunda, `nyc-public-library` classical facade, `nyc-flatiron-wedge` 87 m acute wedge, `nyc-haughwout` 90° cast-iron L-corner — evaluated strictly on blind right-half held-out views and blind 20% spatial-block held-out LiDAR), Co-Evolution ships verified **training recipes** (`coevolution/splat_train_recipe.py`), pure-CPU `$0` **post-processing** (`coevolution/splat_postprocess.py`), and pure-CPU `$0` **TSDF mesh extraction** (`coevolution/splat_mesh_extract.py`):
 
 | Track | Preset / Champion | Primary Blind Geometry | Blind Photometry / Topology | Footprint / Cohesion |
 | --- | --- | --- | --- | --- |
+| **Track #6 (4-Unseen L4 7.5k)** | **`metric_lidar_v3_perceptual`** *(on top of `v2`)* | **`0.798 m` unseen mesh (`-2.8 cm`), `0.937 m` splat** | **`-0.0078` unseen LPIPS (`-0.0141` sweep)**, `-6.3%` shadows | **`-20.2%` raw SH0 MB**, pure-math |
 | **Track #4 (4-LM Verified)** | **`metric_lidar_v2`** *(on top of `v1`)* | **`0.700 m` splat (`-32.7 cm`) · `0.466 m` mesh (`-25.2 cm`)** | **`+0.11 dB` PSNR**, unseen Flatiron `0.400 m`, Haughwout `0.354 m` | **`-5.7%` clean WT, `79.6%` main comp** |
 | **Track #2 (12k steps L4)** | `metric_lidar_v1` *(vs Stage-A base)* | **`-140.9 cm` (`-46.4%`) LiDAR p50** | **`+0.43 dB` PSNR, `-0.0025` LPIPS**, `+3.1%` cov | `+0.4%` WT |
 | **E2E (12k + `splat-clean`)** | `metric_lidar_v1` + `pareto_v1` | **`-136.4 cm` LiDAR p50** (`+68.34` Pareto) | **`+0.29 dB` PSNR**, `+2.4%` cov | **`-9.8%` WT, `-31.5%` MB** |

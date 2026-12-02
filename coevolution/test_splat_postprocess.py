@@ -90,6 +90,12 @@ def test_splat_train_recipes_and_guardrails(tmp_path: Path):
         recipe = get_train_recipe(name)
         assert recipe.validate() == [], f"Preset {name} triggered unexpected warnings: {recipe.validate()}"
 
+    # Verified Track #6 perceptual & SH0-compact champion (`metric_lidar_v3_perceptual`)
+    v3 = get_train_recipe("metric_lidar_v3_perceptual")
+    assert v3.max_sh_deg == 0 and v3.use_ms_ssim is True and v3.all_lr_tail is True
+    assert v3.depth_w_early == 0.22 and v3.depth_w_late == 0.01 and v3.bila_gl == 8 and v3.op_decay_mul == 0.98
+    assert v3.validate() == []
+
     # Verified Track #4 4-landmark champion (`metric_lidar_v2`, default)
     v2 = get_train_recipe("metric_lidar_v2")
     assert v2.dense_lidar_seed is True and v2.init_pca_normals is True
