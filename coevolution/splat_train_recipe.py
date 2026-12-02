@@ -184,6 +184,51 @@ TRAIN_PRESETS: dict[str, Splat2DGSTrainRecipe] = {
         midtrain_snap_max_m=0.16,
         recommended_postprocess_preset="pareto_v2",
     ),
+    "metric_lidar_v4_perceptual": Splat2DGSTrainRecipe(
+        name="metric_lidar_v4_perceptual",
+        description=(
+            "Track #7 perceptual unification preset (U04/V7, +4.94 sweep / +1.41 raw / +2.73 clean Pareto "
+            "over metric_lidar_v4 across Guggenheim, NYPL, Flatiron Wedge & Haughwout at 5,500 steps): "
+            "fuses metric_lidar_v4's ps_dedup_15 + 3-stage gentle mid-training snap (40%/65%/82%) with "
+            "3-scale MS-SSIM, all-param late cosine LR tail (non-means), 6x4x8 high-luma bilagrid, "
+            "op_decay_mul=0.98, and gentler annealed depth (0.25->0.02, beta=0.09, w_grad=0.06). "
+            "Delivers +0.126 dB clean PSNR (+0.321 dB Flatiron), -0.0047 clean LPIPS, +0.95% cov, -1.8% WT "
+            "(0.3101), and 0.386 m Flatiron / 0.325 m Haughwout TSDF meshes; trades +2.6 cm 4-LM blind LiDAR "
+            "and curved-rotunda mesh cohesion (0.477 m vs 0.456 m for metric_lidar_v4 default)."
+        ),
+        max_sh_deg=0,
+        sh0_lr=3.5e-3,
+        lr_sched="exp",
+        dense_lidar_seed=True,
+        init_pca_normals=True,
+        zbuf_dedup_seed_m=0.15,
+        w_depth=0.25,
+        depth_w_early=0.25,
+        depth_w_late=0.02,
+        depth_anneal_start=0.45,
+        depth_beta=0.09,
+        depth_gate=4.5,
+        depth_both=True,
+        depth_start_frac=0.10,
+        fine_zbuf=True,
+        use_ms_ssim=True,
+        bila_gx=6,
+        bila_gy=4,
+        bila_gl=8,
+        bila_freeze_frac=0.12,
+        bila_tv_w=0.025,
+        soft_op_decay=True,
+        op_decay_mul=0.98,
+        op_decay_start_frac=0.20,
+        cap_max=240_000,
+        all_lr_tail=True,
+        w_grad=0.06,
+        midtrain_snap=True,
+        midtrain_snap_fracs=(0.40, 0.65, 0.82),
+        midtrain_snap_alpha=0.38,
+        midtrain_snap_max_m=0.16,
+        recommended_postprocess_preset="pareto_v2",
+    ),
     "metric_lidar_v3_perceptual": Splat2DGSTrainRecipe(
         name="metric_lidar_v3_perceptual",
         description=(
@@ -364,6 +409,9 @@ AUTORESEARCH_GUARDRAILS: dict[str, str] = {
     "no_unanchored_pose_opt": "Fixed ALIKED+LightGlue poses outperformed soft SE(3) pose refinement (N08 -0.88 Pareto).",
     "no_patch_vgg_lpips_train": "Patch VGG LPIPS training loss (P07) traded -0.17 dB PSNR; pure-math MS-SSIM + cosine LR tail beat it (-0.0141 LPIPS, +0.14 dB PSNR).",
     "no_cosine_with_soft_op_decay": "Do not combine lr_sched='cosine' with soft_op_decay=True (T01/T08 inflated raw wall thickness +25.7%).",
+    "no_midtrain_reseed_injection": "Do not inject new surfels mid-training via alpha-gap LiDAR reseeding (Track #6 G01/G02/G05/G07 lost -0.22 to -0.54 dB PSNR and -3.3% to -5.5% cov even at cap_max=300k).",
+    "keep_midtrain_snap_planarity_042": "Keep mid-training planar snap planarity_thr around 0.42 (tightening to 0.32 regressed 4-LM 5.5k-step blind LiDAR +2.6 cm and TSDF mesh +3.2 cm: 0.463 m -> 0.495 m).",
+    "keep_depth_w_035_for_curved_mesh": "Keep depth_w_early=0.35 / depth_w_late=0.05 (metric_lidar_v4 default) when TSDF mesh cohesion on curved facades matters: Track #7 U04 (0.25->0.02) won +2.73 clean Pareto (+0.126 dB PSNR, -0.0047 LPIPS) but drifted +2.6 cm 4-LM blind LiDAR and dropped Guggenheim TSDF main comp (62.4% -> 30.0%); pure use_ms_ssim=True at 0.35->0.05 (U01) improved both -5.5 cm LiDAR and +0.15 dB PSNR in the 2.2k sweep.",
 }
 
 

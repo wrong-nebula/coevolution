@@ -114,6 +114,13 @@ def test_splat_train_recipes_and_guardrails(tmp_path: Path):
     assert v4.recommended_postprocess_preset == "pareto_v2"
     assert v4.validate() == []
 
+    # Verified Track #7 perceptual unification preset (`metric_lidar_v4_perceptual`)
+    v4p = get_train_recipe("metric_lidar_v4_perceptual")
+    assert v4p.max_sh_deg == 0 and v4p.use_ms_ssim is True and v4p.all_lr_tail is True
+    assert v4p.zbuf_dedup_seed_m == 0.15 and v4p.midtrain_snap is True and v4p.midtrain_snap_fracs == (0.40, 0.65, 0.82)
+    assert v4p.depth_w_early == 0.25 and v4p.depth_w_late == 0.02 and v4p.bila_gl == 8 and v4p.w_grad == 0.06
+    assert v4p.validate() == []
+
     # Verified Track #6 perceptual & SH0-compact champion (`metric_lidar_v3_perceptual`)
     v3p = get_train_recipe("metric_lidar_v3_perceptual")
     assert v3p.max_sh_deg == 0 and v3p.use_ms_ssim is True and v3p.all_lr_tail is True
@@ -228,10 +235,31 @@ def test_splat_mesh_tsdf_extraction_and_cli(tmp_path: Path):
     assert len(ys) == stats["n_verts"]
     assert float(np.median(np.abs(ys))) < 0.05
 
+    # Verify cohesive_wide_v2 default preset (6v trunc + 1-pass 26-neighbor morphological gap closing)
+    out_obj_v2 = tmp_path / "wall_v2.obj"
+    stats_v2 = extract_mesh_from_depth_npz(npz_path, out_obj=out_obj_v2, preset="cohesive_wide_v2", voxel_size=0.15)
+    assert out_obj_v2.is_file() and stats_v2["n_faces"] > 50 and stats_v2["main_comp_pct"] >= 95.0
+    ys_v2 = [float(line.split()[2]) for line in out_obj_v2.read_text().splitlines() if line.startswith("v ")]
+    assert float(np.median(np.abs(ys_v2))) < 0.05
+
+    # Verify close_tsdf_small_gaps bridges a synthetic 1-voxel unobserved crack without altering observed voxels
+    from splat_mesh_extract import close_tsdf_small_gaps
+    vol_s = np.zeros((7, 7, 7), dtype=np.float32)
+    vol_s[:, :3, :] = 0.5
+    vol_s[:, 3, :] = 0.0
+    vol_s[:, 4:, :] = -0.5
+    vol_w = np.full((7, 7, 7), 3.0, dtype=np.float32)
+    vol_w[3, 3, 3] = 0.0  # 1-voxel unobserved crack in the middle of the wall plane
+    vol_s[3, 3, 3] = 1.0  # uninitialized sentinel
+    tsdf_closed, obs_closed = close_tsdf_small_gaps(vol_s, vol_w, min_obs=1.4, min_nb=9, passes=1)
+    assert bool(obs_closed[3, 3, 3]) is True
+    assert abs(float(tsdf_closed[3, 3, 3])) < 1e-5
+    assert float(tsdf_closed[2, 1, 2]) == 0.5  # observed voxels stay untouched
+
     # Verify precision_cos_v1 preset and CLI --list
     stats_cos = extract_mesh_from_depth_npz(npz_path, preset="precision_cos_v1", voxel_size=0.15)
     assert stats_cos["n_faces"] > 50
-    assert set(MESH_EXTRACT_PRESETS) >= {"cohesive_wide_v1", "balanced_clean_v1", "precision_cos_v1", "baseline_tsdf"}
+    assert set(MESH_EXTRACT_PRESETS) >= {"cohesive_wide_v2", "cohesive_wide_v1", "balanced_clean_v1", "precision_cos_v1", "baseline_tsdf"}
     assert cli_main(["splat-mesh", "--list"]) == 0
 
     # Verify small-component floater filter drops a tiny isolated triangle island

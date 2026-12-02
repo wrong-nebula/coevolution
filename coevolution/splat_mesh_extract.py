@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from scipy.ndimage import convolve
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 
@@ -146,9 +147,31 @@ def _surface_nets_isosurface(
     return verts, np.vstack(faces_list)
 
 MESH_EXTRACT_PRESETS: dict[str, dict[str, Any]] = {
+    "cohesive_wide_v2": {
+        "description": (
+            "Track #3 v2 4-landmark Champion (+1.79 over cohesive_wide_v1): 0.30 m voxel, 6-voxel truncation, "
+            "alpha_min=0.48, min_obs=1.4, and 1-pass opposing-axis-bridged 26-neighbor morphological TSDF "
+            "micro-gap closing (min_nb=9, require_bridge=True) on `splat-clean(pareto_v2)` — cuts 4-landmark "
+            "blind 20% LiDAR p50 by -13.1 cm (1.674 m -> 1.543 m) and removes -198 floating fragments "
+            "(1904.5 -> 1706.5) with zero outer-frustum dilation and sharp F1@50 (10.41%)."
+        ),
+        "voxel_size": 0.30,
+        "trunc_voxels": 6.0,
+        "depth_mode": "median",
+        "agree_tau": 0.0,
+        "alpha_min": 0.48,
+        "weight_mode": "uniform",
+        "min_obs": 1.4,
+        "gap_close_passes": 1,
+        "gap_close_min_nb": 9,
+        "gap_close_require_bridge": True,
+        "min_comp_frac": 0.0,
+        "taubin_iters": 0,
+        "use_cleaned_splat": True,
+    },
     "cohesive_wide_v1": {
         "description": (
-            "Track #3 Champion (M17, +10.10 Pareto): 0.30 m voxel, 5-voxel truncation, median 2DGS depth "
+            "Track #3 v1 Champion (M17, +10.10 Pareto): 0.30 m voxel, 5-voxel truncation, median 2DGS depth "
             "from `splat-clean(pareto_v1)` (-30.2 cm blind LiDAR p50, +27.5% main-component cohesion)."
         ),
         "voxel_size": 0.30,
@@ -158,6 +181,8 @@ MESH_EXTRACT_PRESETS: dict[str, dict[str, Any]] = {
         "alpha_min": 0.50,
         "weight_mode": "uniform",
         "min_obs": 1.5,
+        "gap_close_passes": 0,
+        "gap_close_min_nb": 9,
         "min_comp_frac": 0.0,
         "taubin_iters": 0,
         "use_cleaned_splat": True,
@@ -174,6 +199,8 @@ MESH_EXTRACT_PRESETS: dict[str, dict[str, Any]] = {
         "alpha_min": 0.50,
         "weight_mode": "uniform",
         "min_obs": 4.0,
+        "gap_close_passes": 0,
+        "gap_close_min_nb": 9,
         "min_comp_frac": 0.03,
         "taubin_iters": 0,
         "use_cleaned_splat": False,
@@ -190,6 +217,8 @@ MESH_EXTRACT_PRESETS: dict[str, dict[str, Any]] = {
         "alpha_min": 0.65,
         "weight_mode": "alpha_cos",
         "min_obs": 1.5,
+        "gap_close_passes": 0,
+        "gap_close_min_nb": 9,
         "min_comp_frac": 0.02,
         "taubin_iters": 0,
         "use_cleaned_splat": False,
@@ -203,6 +232,8 @@ MESH_EXTRACT_PRESETS: dict[str, dict[str, Any]] = {
         "alpha_min": 0.50,
         "weight_mode": "uniform",
         "min_obs": 1.5,
+        "gap_close_passes": 0,
+        "gap_close_min_nb": 9,
         "min_comp_frac": 0.0,
         "taubin_iters": 0,
         "use_cleaned_splat": False,
@@ -212,8 +243,48 @@ MESH_EXTRACT_PRESETS: dict[str, dict[str, Any]] = {
 MESH_AUTORESEARCH_GUARDRAILS: dict[str, str] = {
     "no_expected_depth_tsdf": "Avoid depth_mode='expected' (+53.0 cm precision error, -2.6% F1@50); use median 2DGS depth.",
     "no_over_strict_min_obs": "Keep min_obs <= 4.0 (min_obs=5.0 caused +69.0 cm blind holdout recall regression).",
-    "use_5v_trunc_for_cohesion": "trunc_voxels=5.0 at 0.30 m voxel boosted main connected-component cohesion +27.5%.",
+    "use_5v_trunc_for_cohesion": "trunc_voxels=5.0..6.0 at 0.30 m voxel boosted main connected-component cohesion +27.5%.",
+    "no_3d_gaussian_tsdf_blur": "Avoid 3D Gaussian TSDF blurring (sigma >= 0.65 softened zero-crossings, -1.05% to -1.68% F1@50); use 1-pass 26-neighbor morphological gap closing instead.",
+    "no_recall_component_pruning": "Keep min_comp_frac=0.0 for peak blind LiDAR recall (pruning even 16-face islands regressed 4-landmark blind holdout p50 by +18.3 cm); use balanced_clean_v1 or downstream Stage-2 cleanup when a single clean component is needed.",
 }
+
+
+def close_tsdf_small_gaps(
+    vol_tsdf: np.ndarray,
+    vol_w: np.ndarray,
+    min_obs: float,
+    *,
+    min_nb: int = 9,
+    passes: int = 1,
+    require_bridge: bool = True,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Morphologically bridge 1-voxel unobserved micro-cracks in a TSDF volume via 26-neighbor mean interpolation.
+
+    Only fills unobserved voxels (`vol_w < min_obs`) surrounded by at least `min_nb` observed 26-neighbors
+    (and, when `require_bridge=True`, straddled by observed voxels on at least one opposing axis pair so flat
+    outer frustum boundaries are never dilated), leaving all observed TSDF values untouched.
+    """
+    tsdf = np.asarray(vol_tsdf, dtype=np.float32).copy()
+    obs = np.asarray(vol_w) >= float(min_obs)
+    if passes <= 0:
+        return tsdf, obs
+    kernel = np.ones((3, 3, 3), dtype=np.float32)
+    kernel[1, 1, 1] = 0.0
+    for _ in range(int(passes)):
+        nb_cnt = convolve(obs.astype(np.float32), kernel, mode="constant", cval=0.0)
+        fill = (~obs) & (nb_cnt >= float(min_nb))
+        if require_bridge:
+            bridge = np.zeros_like(obs)
+            bridge[1:-1, :, :] |= obs[:-2, :, :] & obs[2:, :, :]
+            bridge[:, 1:-1, :] |= obs[:, :-2, :] & obs[:, 2:, :]
+            bridge[:, :, 1:-1] |= obs[:, :, :-2] & obs[:, :, 2:]
+            fill &= bridge
+        if not np.any(fill):
+            break
+        nb_sum = convolve(np.where(obs, tsdf, 0.0).astype(np.float32), kernel, mode="constant", cval=0.0)
+        tsdf[fill] = nb_sum[fill] / np.maximum(nb_cnt[fill], 1.0)
+        obs = obs | fill
+    return tsdf, obs
 
 
 def taubin_smooth_mesh(
@@ -408,7 +479,7 @@ def extract_mesh_from_tsdf_views(
     roi_min: np.ndarray,
     roi_max: np.ndarray,
     *,
-    preset: str = "cohesive_wide_v1",
+    preset: str = "cohesive_wide_v2",
     **overrides: Any,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
     """Run Colab-autoresearched 2DGS TSDF integration + Marching Cubes + topology cleanup."""
@@ -431,7 +502,20 @@ def extract_mesh_from_tsdf_views(
         far_plane=float(cfg.get("far_plane", 250.0)),
     )
     min_obs = float(cfg["min_obs"])
-    mask_obs = vol_w >= min_obs
+    gap_passes = int(cfg.get("gap_close_passes", 0))
+    gap_min_nb = int(cfg.get("gap_close_min_nb", 9))
+    gap_require_bridge = bool(cfg.get("gap_close_require_bridge", True))
+    if gap_passes > 0:
+        vol_tsdf, mask_obs = close_tsdf_small_gaps(
+            vol_tsdf,
+            vol_w,
+            min_obs,
+            min_nb=gap_min_nb,
+            passes=gap_passes,
+            require_bridge=gap_require_bridge,
+        )
+    else:
+        mask_obs = vol_w >= min_obs
     vol_masked = np.where(mask_obs, vol_tsdf, 1.0)
     if _skimage_marching_cubes is not None:
         try:
@@ -470,7 +554,7 @@ def extract_mesh_from_depth_npz(
     depth_npz: Path | str,
     *,
     out_obj: Path | str | None = None,
-    preset: str = "cohesive_wide_v1",
+    preset: str = "cohesive_wide_v2",
     **overrides: Any,
 ) -> dict[str, Any]:
     """Load a multi-view depth bundle `.npz` and extract a clean `.obj` mesh."""

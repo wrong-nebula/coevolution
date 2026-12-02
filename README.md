@@ -82,6 +82,8 @@ Across subsequent generations, painted ornament is promoted into real 3D geometr
 | **Sub-Meter Prop** | Tactical Modern Carbine | `full_sphere` | — | `54.5%` (`5,323 px/m`) | `0.999` | `0` |
 | **Vehicle** | 1980s Group B Rally Coupe | `full_sphere` | `6,209` tris (`5.35%`) | `59.4%` (`487 px/m`) | `0.999` | `0` |
 | **Curved SDS Furniture** | Molded-Walnut Lounge Chair | `full_sphere` | `7.01%` area | `67.5%` (`1,932 px/m`) | `1.000` | `0` |
+| **Real Street-View TSDF** | NYPL Facade (`77.9 m`, 1440px) | `ground_overhang` | `0` *(open shell preserved)* | `58.0%` (`49.7 px/m`) | `1.000` | `7 / 42k` (`0.017%`) |
+| **Real Street-View TSDF** | Flatiron Wedge (`93.6 m`, `cohesive_wide_v2`) | `ground_overhang` | `69` (`0.05%`, shell kept) | `47.6%` (`21.8 px/m`) | `1.001` | **`0 / 55k` (`0.000%`)** |
 
 ---
 
@@ -155,25 +157,30 @@ python3 coevolution/cli.py splat-recipe --preset metric_lidar_v4 --out <out_dir>
 # $0 Colab-autoresearched 2DGS splat post-processing (pareto_v2: -21.2% WT, +0.4 cm LiDAR, +0.016 dB PSNR, -31.3% MB)
 python3 coevolution/cli.py splat-clean --ply <in_2dgs.ply> --out-ply <clean.ply> --out-npz <clean_q.npz> --preset pareto_v2
 
-# $0 Colab-autoresearched Track #3 2DGS -> Mesh TSDF extraction (0.466 m–0.480 m blind 4-landmark LiDAR p50)
-python3 coevolution/cli.py splat-mesh --depth-npz <views_depth.npz> --out-obj <mesh.obj> --preset cohesive_wide_v1
+# $0 Colab-autoresearched Track #3 2DGS -> Mesh TSDF extraction (default: cohesive_wide_v2, -13.1 cm vs v1, -198 fewer shards)
+python3 coevolution/cli.py splat-mesh --depth-npz <views_depth.npz> --out-obj <mesh.obj> --preset cohesive_wide_v2
 ```
 
 ---
 
 ## 2DGS Metric Splat Training, Post-Processing & Mesh Extraction (Colab GPU Autoresearch)
 
+![8-Landmark 2DGS Metric Autoresearch Benchmarks — Blind 20% LiDAR p50 Collapse, Post-Processing & Perceptual Gains Across All 8 NYC Topologies](docs/assets/fig_2dgs_autoresearch_8lm.jpg)
+
 Across **130+ Karpathy-style Colab GPU autoresearch experiments** spanning **6 tracks** on **8 diverse NYC architectural topologies** (`nyc-guggenheim` curved rotunda, `nyc-public-library` classical facade, `nyc-flatiron-wedge` 87 m acute wedge, `nyc-haughwout` 90° cast-iron L-corner, plus 4 brand-new unseen landmarks: `nyc-st-patricks-cathedral`, `nyc-dakota-apartments`, `nyc-met-museum`, `nyc-federal-hall` — evaluated strictly on blind right-half held-out views and blind 20% spatial-block held-out LiDAR), Co-Evolution ships verified **training recipes** (`coevolution/splat_train_recipe.py`), pure-CPU `$0` **post-processing** (`coevolution/splat_postprocess.py`), and pure-CPU `$0` **TSDF mesh extraction** (`coevolution/splat_mesh_extract.py`):
 
 | Track | Preset / Champion | Primary Blind Geometry | Blind Photometry / Topology | Footprint / Cohesion |
 | --- | --- | --- | --- | --- |
-| **Track #5-b (4-LM Verified)** | **`metric_lidar_v4`** + **`pareto_v2`** *(on top of `v2`)* | **`+3.71` raw / `+3.96` clean Pareto** · `-0.5 cm` clean drift (`0.725 m`) | **`+0.186 dB` clean PSNR** (`+0.317 dB` Flatiron), **`-13.7 cm` NYPL p90** | **`-7.3%` clean WT (`0.316`), `-21.3%` raw MB** |
+| **1440px + SegFormer-B2 (NYPL L4)** | **`metric_lidar_v3_perceptual`** + `pareto_v1` | **`0.621 m` blind LiDAR (`-29.3 cm` vs 15k base, `-1.6 cm` vs `v2`)** | **`16.04 dB` PSNR (`+0.38 dB` vs `v2`), `-0.0203` LPIPS vs `v2`** | **`-24.3%` MB (`3.43 MB`), `92.1%` TSDF mesh** |
+| **Track #7 (4-LM Verified)** | **`metric_lidar_v4_perceptual`** + `pareto_v2` *(on `v4`)* | **`+1.41` raw / `+2.73` clean Pareto** · `0.386 m` Flatiron / `0.325 m` Haughwout mesh | **`+0.126 dB` PSNR (`+0.321 dB` Flatiron), `-0.0047` LPIPS**, `+0.95%` cov | **`-1.8%` clean WT (`0.310`)**, `v4` stays mesh default (`0.456 m`) |
+| **Track #5-b (4-LM Verified)** | **`metric_lidar_v4`** + **`pareto_v2`** *(on top of `v2`)* | **`+3.71` raw / `+3.96` clean Pareto** · `0.456 m` 4-LM mesh (`78.7%` main) | **`+0.186 dB` clean PSNR** (`+0.317 dB` Flatiron), **`-13.7 cm` NYPL p90** | **`-7.3%` clean WT (`0.316`), `-21.3%` raw MB** |
 | **Track #6 (4-Unseen L4 7.5k)** | **`metric_lidar_v3_perceptual`** *(on top of `v2`)* | **`0.798 m` unseen mesh (`-2.8 cm`), `0.937 m` splat** | **`-0.0078` unseen LPIPS (`-0.0141` sweep)**, `-6.3%` shadows | **`-20.2%` raw SH0 MB**, pure-math |
 | **Track #5 (4-LM Verified)** | `metric_lidar_v3` + `pareto_v2` *(mesh-priority)* | **`0.707 m` clean splat (`-2.9 cm`) · `0.480 m` mesh (`-2.6 cm`)** | `-12.3 cm` LiDAR p90, `+0.26%` cov | `-5.0%` clean WT, `76.4%` main comp |
 | **Track #4 (4-LM Verified)** | `metric_lidar_v2` *(on top of `v1`)* | `0.700 m` splat (`-32.7 cm`) · `0.466 m` mesh (`-25.2 cm`) | `+0.11 dB` PSNR, unseen Flatiron `0.400 m`, Haughwout `0.354 m` | `-5.7%` clean WT, `79.6%` main comp |
 | **Track #2 (12k steps L4)** | `metric_lidar_v1` *(vs Stage-A base)* | **`-140.9 cm` (`-46.4%`) LiDAR p50** | **`+0.43 dB` PSNR, `-0.0025` LPIPS**, `+3.1%` cov | `+0.4%` WT |
 | **E2E (12k + `splat-clean`)** | `metric_lidar_v1` + `pareto_v1` | **`-136.4 cm` LiDAR p50** (`+68.34` Pareto) | **`+0.29 dB` PSNR**, `+2.4%` cov | **`-9.8%` WT, `-31.5%` MB** |
 | **Track #1 v2 (`$0` CPU)** | **`pareto_v2`** / **`pareto_v2_compact`** | **`+0.4 cm` / `+0.3 cm` LiDAR** (`-2.5 cm` vs `v1`) | **`+0.016 dB` PSNR**, `99.3%` cov (`+16.85` Pareto) | **`-21.2%` WT**, `-31.3%` / `-37.0%` MB |
+| **Track #3 v2 Mesh (`$0` CPU)** | **`cohesive_wide_v2`** *(6v + bridge gap-close)* | **`-13.1 cm` blind LiDAR vs `v1`** (`1.674 -> 1.543 m`) | **`10.41%` F1@50** *(zero frustum dilation)* | **`-198` fewer shards (`75.6%` main comp)** |
 | **Track #3 Mesh (`$0` CPU)** | `cohesive_wide_v1` *(M17, 5v trunc)* | **`-30.2 cm` blind mesh LiDAR p50** (`+10.10` Pareto) | `NYPL 0.610 m` · `Guggenheim 0.498 m` *(w/ `v2`)* | **`+27.5%` main comp (`79.6%` w/ `v2`)** |
 | **Track #3 Mesh (`$0` CPU)** | `balanced_clean_v1` *(M16 strict)* | **`-3.1 cm` recall, `-9.2 cm` precision** | **`+1.0%` F1@50, `+0.3%` F1@25** | **`+6.3%` main comp** |
 | **Track #3 Mesh (`$0` CPU)** | `precision_cos_v1` *(M06 `alpha_cos`)* | **`-28.1 cm` building precision** | **`+1.9%` F1@50, `+1.0%` F1@25** | Grazing-angle filtered |
