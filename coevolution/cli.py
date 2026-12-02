@@ -582,6 +582,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--min-tris", type=int, default=100)
     s.add_argument("--pierce-normal-dot", type=float, default=-0.55)
     s.add_argument("--deep-area-frac", type=float, default=0.30)
+    s.add_argument(
+        "--allow-open-shell",
+        action="store_true",
+        help="Allow open perimeter boundary edges (2.5D street-view facade scans) while still rejecting internal T-junction non-manifold edges",
+    )
     s.set_defaults(func=cmd_stage2_audit)
 
     s = sub.add_parser("splat-clean", help="Run $0 Colab-autoresearched 2DGS splat post-processing (planar snap, SH1 denoise, Morton quantize)")
