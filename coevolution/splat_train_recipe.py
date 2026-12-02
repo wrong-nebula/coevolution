@@ -49,14 +49,19 @@ class Splat2DGSTrainRecipe:
     rob_q: float = 0.92
     rob_floor: float = 0.15
     w_sky: float = 0.22
-    # Geometry Initialization (Track #4)
+    # Geometry Initialization (Track #4 & Track #5)
     dense_lidar_seed: bool = False
     init_pca_normals: bool = False
-    # 2DGS Surface Planarity
+    zbuf_dedup_seed_m: float = 0.0
+    # 2DGS Surface Planarity & Mid-Training Manifold Consolidation (Track #5)
     w_nrm: float = 0.04
     w_dist: float = 0.06
     w_exp_med: float = 0.0
     surf_start_frac: float = 0.20
+    midtrain_snap: bool = False
+    midtrain_snap_fracs: tuple[float, ...] = (0.48, 0.74)
+    midtrain_snap_alpha: float = 0.45
+    midtrain_snap_max_m: float = 0.18
     # Metric 80%-Train-LiDAR Depth Supervision (zero holdout leakage)
     w_depth: float = 0.04
     depth_w_early: float | None = None
@@ -133,10 +138,52 @@ class Splat2DGSTrainRecipe:
             )
         if self.lr_sched not in ("exp", "cosine"):
             warnings.append(f"Unsupported lr_sched='{self.lr_sched}'; choose 'cosine' or 'exp'.")
+        if self.soft_op_decay and self.lr_sched == "cosine":
+            warnings.append(
+                "Combining soft_op_decay=True (no hard resets) with lr_sched='cosine' inflated raw wall "
+                "thickness by +25.7% in Track #5 Colab ablations (T01/T08); keep lr_sched='exp' under soft_op_decay."
+            )
         return warnings
 
 
 TRAIN_PRESETS: dict[str, Splat2DGSTrainRecipe] = {
+    "metric_lidar_v4": Splat2DGSTrainRecipe(
+        name="metric_lidar_v4",
+        description=(
+            "Track #5-b 4-landmark verified overall champion (B06/V5, +5.74 sweep / +3.71 raw / +3.96 clean "
+            "Pareto ON TOP OF metric_lidar_v2 across Guggenheim, NYPL, Flatiron Wedge & Haughwout): "
+            "decouples native SH0 (`max_sh_deg=0`, `sh0_lr=3.5e-3`) from cosine LR (keeping `lr_sched='exp'` "
+            "to eliminate +25.7% wall-thickness bloat), pairs with PointSplat Z-buffered 0.15 m exterior dedup "
+            "seeding + 3-stage gentle mid-training planar snap at 40%/65%/82% (`alpha=0.38`, `max_snap_m=0.16 m`). "
+            "Delivers -21.3% raw MB (2.64 vs 3.36 MB), -5.4% raw / -7.3% clean WT (0.3159), +0.186 dB clean "
+            "blind PSNR across all 4 landmarks (+0.317 dB Flatiron), and -0.5 cm LiDAR improvement under `pareto_v2`."
+        ),
+        max_sh_deg=0,
+        sh0_lr=3.5e-3,
+        lr_sched="exp",
+        dense_lidar_seed=True,
+        init_pca_normals=True,
+        zbuf_dedup_seed_m=0.15,
+        w_depth=0.35,
+        depth_w_early=0.35,
+        depth_w_late=0.05,
+        depth_anneal_start=0.50,
+        depth_beta=0.08,
+        depth_gate=4.5,
+        depth_both=True,
+        depth_start_frac=0.10,
+        fine_zbuf=True,
+        bila_freeze_frac=0.12,
+        bila_tv_w=0.025,
+        soft_op_decay=True,
+        cap_max=240_000,
+        w_grad=0.12,
+        midtrain_snap=True,
+        midtrain_snap_fracs=(0.40, 0.65, 0.82),
+        midtrain_snap_alpha=0.38,
+        midtrain_snap_max_m=0.16,
+        recommended_postprocess_preset="pareto_v2",
+    ),
     "metric_lidar_v3_perceptual": Splat2DGSTrainRecipe(
         name="metric_lidar_v3_perceptual",
         description=(
@@ -171,7 +218,64 @@ TRAIN_PRESETS: dict[str, Splat2DGSTrainRecipe] = {
         cap_max=240_000,
         all_lr_tail=True,
         w_grad=0.0,
-        recommended_postprocess_preset="pareto_v1",
+        recommended_postprocess_preset="pareto_v2",
+    ),
+    "metric_lidar_v3": Splat2DGSTrainRecipe(
+        name="metric_lidar_v3",
+        description=(
+            "Track #5 4-landmark verified champion (T04/V4, +4.86 sweep / +1.59 raw / +0.86 clean Pareto "
+            "ON TOP OF metric_lidar_v2 across Guggenheim, NYPL, Flatiron Wedge & Haughwout): adds mid-training "
+            "k=20 opacity-weighted planar manifold consolidation at 48% & 74% of training (`alpha=0.45`, "
+            "`max_snap_m=0.18 m`) paired with `pareto_v2` post-processing. Delivers 0.707 m raw & clean splat "
+            "(zero post-clean drift vs +1.6 cm for v2+pareto_v1; -2.9 cm clean p50, -12.3 cm clean p90, "
+            "-5.0% clean WT) and 0.480 m Track #3 TSDF mesh blind 20% LiDAR p50 (-2.6 cm over v2)."
+        ),
+        dense_lidar_seed=True,
+        init_pca_normals=True,
+        w_depth=0.35,
+        depth_w_early=0.35,
+        depth_w_late=0.05,
+        depth_anneal_start=0.50,
+        depth_beta=0.08,
+        depth_gate=4.5,
+        depth_both=True,
+        depth_start_frac=0.10,
+        fine_zbuf=True,
+        bila_freeze_frac=0.12,
+        bila_tv_w=0.025,
+        soft_op_decay=True,
+        cap_max=240_000,
+        w_grad=0.12,
+        midtrain_snap=True,
+        midtrain_snap_fracs=(0.48, 0.74),
+        recommended_postprocess_preset="pareto_v2",
+    ),
+    "metric_lidar_v3_dedup_seed": Splat2DGSTrainRecipe(
+        name="metric_lidar_v3_dedup_seed",
+        description=(
+            "Track #5 geometry-priority seed variant (T03, +4.26 sweep Pareto ON TOP OF metric_lidar_v2): "
+            "replaces raw un-occluded LiDAR seeding with per-view Z-buffered exterior coloring + 0.15 m "
+            "weighted single-layer voxel-deduplicated centroid seeding (-12.1 cm blind LiDAR p50, -25.2 cm "
+            "blind LiDAR p90, +1.23% coverage at 2,200 steps; minor -0.13 dB PSNR trade-off)."
+        ),
+        dense_lidar_seed=True,
+        init_pca_normals=True,
+        zbuf_dedup_seed_m=0.15,
+        w_depth=0.35,
+        depth_w_early=0.35,
+        depth_w_late=0.05,
+        depth_anneal_start=0.50,
+        depth_beta=0.08,
+        depth_gate=4.5,
+        depth_both=True,
+        depth_start_frac=0.10,
+        fine_zbuf=True,
+        bila_freeze_frac=0.12,
+        bila_tv_w=0.025,
+        soft_op_decay=True,
+        cap_max=240_000,
+        w_grad=0.12,
+        recommended_postprocess_preset="pareto_v2",
     ),
     "metric_lidar_v2": Splat2DGSTrainRecipe(
         name="metric_lidar_v2",
@@ -259,10 +363,11 @@ AUTORESEARCH_GUARDRAILS: dict[str, str] = {
     "no_unsupervised_half_res_warmup": "Do not disable LiDAR depth during 0.5x warmup (N07 caused +60.1 cm blind LiDAR drift).",
     "no_unanchored_pose_opt": "Fixed ALIKED+LightGlue poses outperformed soft SE(3) pose refinement (N08 -0.88 Pareto).",
     "no_patch_vgg_lpips_train": "Patch VGG LPIPS training loss (P07) traded -0.17 dB PSNR; pure-math MS-SSIM + cosine LR tail beat it (-0.0141 LPIPS, +0.14 dB PSNR).",
+    "no_cosine_with_soft_op_decay": "Do not combine lr_sched='cosine' with soft_op_decay=True (T01/T08 inflated raw wall thickness +25.7%).",
 }
 
 
-def get_train_recipe(preset: str = "metric_lidar_v2", **overrides: Any) -> Splat2DGSTrainRecipe:
+def get_train_recipe(preset: str = "metric_lidar_v4", **overrides: Any) -> Splat2DGSTrainRecipe:
     """Return a validated `Splat2DGSTrainRecipe` from a named preset with optional field overrides."""
     if preset not in TRAIN_PRESETS:
         raise ValueError(f"Unknown 2DGS training preset '{preset}'. Choose from: {sorted(TRAIN_PRESETS)}")

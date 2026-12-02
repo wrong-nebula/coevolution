@@ -183,6 +183,19 @@ def cmd_hull(args: argparse.Namespace) -> int:
         cmd.append("--fine-refine")
     if args.sam3_masks:
         cmd.extend(["--sam3-masks", args.sam3_masks])
+    if args.backend == "legacy":
+        if args.two_pass:
+            cmd.append("--two-pass")
+            cmd.extend(["--coarse-grid", str(args.coarse_grid)])
+            if args.min_cell_size is not None:
+                cmd.extend(["--min-cell-size", str(args.min_cell_size)])
+            if args.refine_overhangs:
+                cmd.append("--refine-overhangs")
+                cmd.extend(["--refine-voxel-m", str(args.refine_voxel_m)])
+        if args.out_obj:
+            cmd.extend(["--out-obj", args.out_obj])
+        if args.consensus_ratio is not None:
+            cmd.extend(["--consensus-ratio", str(args.consensus_ratio)])
     return _run(cmd)
 
 
@@ -344,6 +357,11 @@ def cmd_splat_clean(args: argparse.Namespace) -> int:
         out_ply=args.out_ply or None,
         out_npz=args.out_npz or None,
         preset=args.preset,
+        cameras_path=args.cameras or None,
+        dda_voxel_size=args.dda_voxel_size,
+        dda_ray_stride=args.dda_ray_stride,
+        dda_dedup_per_cell=args.dda_dedup_cells,
+        dda_visibility_mode=args.dda_visibility_mode,
     )
     print(json.dumps(stats, indent=2))
     return 0
@@ -446,6 +464,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--grid", type=int, default=88)
     s.add_argument("--no-fine-refine", dest="fine_refine", action="store_false", default=True)
     s.add_argument("--sam3-masks", default="")
+    s.add_argument("--two-pass", action="store_true", help="legacy: 2-pass coarse-to-fine AABB tightening + isotropic voxel grid")
+    s.add_argument("--coarse-grid", type=int, default=48, help="legacy --two-pass: Pass-1 coarse grid resolution (default: 48)")
+    s.add_argument("--min-cell-size", type=float, default=None, help="legacy --two-pass: optional minimum voxel size in meters")
+    s.add_argument("--refine-overhangs", action="store_true", help="legacy --two-pass: Pass-3 per-overhang 2.5 cm local isotropic refinement")
+    s.add_argument("--refine-voxel-m", type=float, default=0.025, help="legacy --refine-overhangs: target Pass-3 voxel size in meters (default: 0.025)")
+    s.add_argument("--out-obj", default="", help="legacy: optional Wavefront .obj path for sub-voxel carved overhang mesh")
+    s.add_argument("--consensus-ratio", type=float, default=None, help="legacy: soft view-consensus ratio in (0, 1] (auto 0.80/0.90 for >=5 views)")
     s.set_defaults(func=cmd_hull)
 
     s = sub.add_parser("proposals", help="Discover 3D architectural sculpting proposals (defaults to InstanceRecon)")
@@ -526,14 +551,19 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--ply", required=True, help="Input 2DGS SH1 binary .ply file")
     s.add_argument("--out-ply", default="", help="Optional output cleaned .ply path")
     s.add_argument("--out-npz", default="", help="Optional output quantized Morton .npz path")
-    s.add_argument("--preset", choices=["pareto_v1", "quality_sharp"], default="pareto_v1")
+    s.add_argument("--preset", choices=["pareto_v2", "pareto_v2_compact", "pareto_v1", "quality_sharp"], default="pareto_v2")
+    s.add_argument("--cameras", default="", help="Optional calibrated OpenCV cameras (.json or .npz) for 3D DDA interior-surfel visibility pruning")
+    s.add_argument("--dda-voxel-size", type=float, default=None, help="Optional metric voxel size for 3D DDA ray query")
+    s.add_argument("--dda-ray-stride", type=int, default=2, help="Pixel ray stride for 3D DDA visibility pruning (default: 2)")
+    s.add_argument("--dda-visibility-mode", choices=["hybrid", "dda", "zbuffer"], default="hybrid", help="Exterior visibility mode: hybrid (DDA + projective Z-buffer, default), dda, or zbuffer")
+    s.add_argument("--dda-dedup-cells", action="store_true", help="Keep at most 1 highest-opacity surface surfel per visible DDA voxel cell")
     s.set_defaults(func=cmd_splat_clean)
 
     s = sub.add_parser("splat-recipe", help="Export $0 Colab-autoresearched 2DGS training recipe presets and empirical guardrails")
     s.add_argument(
         "--preset",
-        choices=["metric_lidar_v2", "metric_lidar_v3_perceptual", "metric_lidar_v1", "perceptual_cosine_sh0", "metric_lidar_sh0_cosine", "stage_a_baseline"],
-        default="metric_lidar_v2",
+        choices=["metric_lidar_v4", "metric_lidar_v3_perceptual", "metric_lidar_v3", "metric_lidar_v3_dedup_seed", "metric_lidar_v2", "metric_lidar_v1", "perceptual_cosine_sh0", "metric_lidar_sh0_cosine", "stage_a_baseline"],
+        default="metric_lidar_v4",
     )
     s.add_argument("--out", default="", help="Optional output JSON path for the training recipe")
     s.add_argument("--list", action="store_true", help="List all 2DGS training presets and guardrails")
