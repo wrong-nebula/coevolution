@@ -349,6 +349,33 @@ def cmd_splat_clean(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_splat_recipe(args: argparse.Namespace) -> int:
+    sys.path.insert(0, str(COEVO))
+    from splat_train_recipe import AUTORESEARCH_GUARDRAILS, TRAIN_PRESETS, get_train_recipe
+
+    if args.list:
+        out = {
+            "presets": {k: v.description for k, v in TRAIN_PRESETS.items()},
+            "guardrails": AUTORESEARCH_GUARDRAILS,
+        }
+        print(json.dumps(out, indent=2))
+        return 0
+
+    recipe = get_train_recipe(args.preset)
+    payload = {
+        "recipe": recipe.to_dict(),
+        "warnings": recipe.validate(),
+        "guardrails": AUTORESEARCH_GUARDRAILS,
+    }
+    text = json.dumps(payload, indent=2)
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(text + "\n")
+    print(text)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="coevolution",
@@ -480,6 +507,16 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--out-npz", default="", help="Optional output quantized Morton .npz path")
     s.add_argument("--preset", choices=["pareto_v1", "quality_sharp"], default="pareto_v1")
     s.set_defaults(func=cmd_splat_clean)
+
+    s = sub.add_parser("splat-recipe", help="Export $0 Colab-autoresearched 2DGS training recipe presets and empirical guardrails")
+    s.add_argument(
+        "--preset",
+        choices=["metric_lidar_v1", "perceptual_cosine_sh0", "metric_lidar_sh0_cosine", "stage_a_baseline"],
+        default="metric_lidar_v1",
+    )
+    s.add_argument("--out", default="", help="Optional output JSON path for the training recipe")
+    s.add_argument("--list", action="store_true", help="List all 2DGS training presets and guardrails")
+    s.set_defaults(func=cmd_splat_recipe)
 
     return p
 

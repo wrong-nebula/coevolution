@@ -77,3 +77,50 @@ def test_splat_postprocess_pareto_recipe_and_ply_roundtrip(tmp_path: Path):
     assert stats_q["wall_thick_after"] < stats_q["wall_thick_before"]
     assert stats_q["size_delta_pct"] < -15.0
     assert measure_wall_thickness_p50(cleaned_q["means"], cleaned_q["opacities"]) < stats_q["wall_thick_before"]
+
+
+def test_splat_train_recipes_and_guardrails(tmp_path: Path):
+    """Verify Colab-autoresearched 2DGS training recipes, CLI export, and anti-pattern guardrails."""
+    import json
+    from cli import main as cli_main
+    from splat_train_recipe import TRAIN_PRESETS, get_train_recipe
+
+    # All built-in presets must pass validation with zero guardrail warnings
+    for name in TRAIN_PRESETS:
+        recipe = get_train_recipe(name)
+        assert recipe.validate() == [], f"Preset {name} triggered unexpected warnings: {recipe.validate()}"
+
+    # Verified 5,500-step metric LiDAR champion parameters
+    champ = get_train_recipe("metric_lidar_v1")
+    assert champ.w_depth == 0.16
+    assert champ.depth_beta == 0.12
+    assert champ.depth_both is True
+    assert champ.use_mcmc is False
+
+    # Pure perceptual + compact SH0 winner parameters
+    perc = get_train_recipe("perceptual_cosine_sh0")
+    assert perc.max_sh_deg == 0
+    assert perc.lr_sched == "cosine"
+    assert perc.sh0_lr == 4.0e-3
+
+    # Verify guardrails catch every empirically proven failure mode from the 21-exp Colab sweep
+    bad_mcmc = get_train_recipe("metric_lidar_v1", use_mcmc=True)
+    assert any("use_mcmc" in w for w in bad_mcmc.validate())
+
+    bad_dist = get_train_recipe("metric_lidar_v1", w_dist=0.25, w_nrm=0.12)
+    assert any("ribbon collapse" in w for w in bad_dist.validate())
+
+    bad_exp_med = get_train_recipe("metric_lidar_v1", w_exp_med=0.12)
+    assert any("w_exp_med" in w for w in bad_exp_med.validate())
+
+    bad_bila = get_train_recipe("metric_lidar_v1", bila_lr=0.005, bila_tv_w=0.005)
+    assert any("bilateral" in w for w in bad_bila.validate())
+
+    # CLI JSON export round-trip
+    out_json = tmp_path / "recipe.json"
+    rc = cli_main(["splat-recipe", "--preset", "metric_lidar_sh0_cosine", "--out", str(out_json)])
+    assert rc == 0
+    data = json.loads(out_json.read_text())
+    assert data["recipe"]["max_sh_deg"] == 0
+    assert data["recipe"]["depth_both"] is True
+    assert data["warnings"] == []

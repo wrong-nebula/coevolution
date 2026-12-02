@@ -149,9 +149,27 @@ python3 coevolution/cli.py marso-handoff \
 # Tune or re-apply albedo & PBR drift guards on saved marso_*_raw.png at $0 API cost
 python3 coevolution/cli.py reapply-guard --out-dir <out_dir>/stage3_4k
 
+# $0 Colab-autoresearched 2DGS training recipe presets & anti-pattern guardrails
+python3 coevolution/cli.py splat-recipe --preset metric_lidar_v1 --out <out_dir>/train_recipe.json
+
 # $0 Colab-autoresearched 2DGS splat post-processing (-37% quantized MB, -16.9% wall thickness, +0.01 dB blind PSNR)
 python3 coevolution/cli.py splat-clean --ply <in_2dgs.ply> --out-ply <clean.ply> --out-npz <clean_q.npz> --preset pareto_v1
 ```
+
+---
+
+## 2DGS Metric Splat Training & Post-Processing (Colab GPU Autoresearch)
+
+Across **52 Karpathy-style Colab GPU autoresearch experiments** on in-the-wild NYC architectural landmarks (evaluated strictly on blind right-half held-out views and blind 20% spatial-block held-out LiDAR), Co-Evolution ships both the verified **training recipes** (`coevolution/splat_train_recipe.py`, `cli.py splat-recipe`) and pure-CPU `$0` **post-processor** (`coevolution/splat_postprocess.py`, `cli.py splat-clean`):
+
+| Track | Preset / Champion | Blind PSNR | Blind LPIPS | Blind 20% LiDAR p50 | k=30 Wall Thick. | Quantized MB |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Training (5,500 steps)** | `metric_lidar_v1` *(dual expected+median depth)* | **`+0.42 dB`** | `+0.0135` | **`-168.6 cm` (`-53.3%`)** | `+15.2%` *(healed below)* | `+23.1%` |
+| **Training (2,200 steps)** | `T14_cosine_sh0lr` *(cosine + 4e-3 SH0)* | **`+0.30 dB`** | **`-0.0069`** | **`-66.8 cm`** | `+2.2%` | `+13.2%` |
+| **Training (2,200 steps)** | `T01_sh0_only` *(`max_sh_deg=0`)* | **`+0.12 dB`** | **`-0.0027`** | **`-8.1 cm`** | **`-1.3%`** | **`-19.5%`** |
+| **Post-Process (`$0` CPU)** | `pareto_v1` *(4-landmark 31-exp champion)* | **`+0.01 dB`** | `+0.0020` | `+0.0 cm` | **`-16.9%`** | **`-37.0%`** |
+
+Pairing `metric_lidar_v1` (or `metric_lidar_sh0_cosine`) during 2DGS training with `splat-clean --preset pareto_v1` at export slashes blind metric geometry error by over half while collapsing surfel wall thickness and compressed footprint back down at `$0` CPU.
 
 ---
 

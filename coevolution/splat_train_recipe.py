@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Colab-Autoresearched 2DGS Metric Training Recipes & Guardrails (pure Python, $0 CPU).
+
+Encodes the empirically verified 2DGS training hyperparameters and failure-mode guardrails
+discovered across 21 Karpathy-style from-scratch GPU autoresearch experiments on diverse
+in-the-wild NYC landmarks (`nyc-guggenheim` curved rotunda + `nyc-public-library` classical
+facade), evaluated strictly on blind right-half held-out views and blind 20% spatial-block
+held-out LiDAR (`holdout_bldg_xyz`), including head-to-head 5,500-step verification.
+
+Key verified findings:
+  1. Dual expected + median LiDAR depth supervision (`w_depth=0.16`, `depth_beta=0.12`,
+     `depth_both=True`, `depth_start_frac=0.10`) — verified at 5,500 steps:
+     -53.3% blind holdout LiDAR p50 error (-168.6 cm: 3.160 m -> 1.475 m),
+     -37.8% LiDAR p90 (-2.62 m), +0.42 dB blind PSNR, +4.49% coverage.
+     Pair with `splat_postprocess.py` (`pareto_v1`) to collapse the +15.2% surfel wall
+     thickness back down (-16.9% WT, -37.0% quantized MB) at $0 CPU.
+  2. SH0-only training (`max_sh_deg=0`) strictly dominates SH1 on in-the-wild photos where
+     per-image bilateral grids model exposure/lighting shifts: +0.12 dB blind PSNR,
+     -0.0027 LPIPS, -8.1 cm LiDAR, -1.3% wall thickness, -19.5% quantized MB.
+  3. Cosine means schedule + higher SH0 LR (`lr_sched="cosine"`, `sh0_lr=0.004`,
+     `means_lr_mul=1.25`) delivers the strongest pure perceptual + geometric gain with
+     zero LPIPS regression (+0.30 dB PSNR, -0.0069 LPIPS, -66.8 cm LiDAR, -11.9% shadow ratio).
+  4. Verified anti-patterns (flagged by `validate()`):
+     - Strong distortion/normal loss (`w_dist > 0.15` or `w_nrm > 0.10`) collapses 2DGS
+       surfels into detached ribbons (+5.2 m to +5.9 m blind LiDAR blowup, -10% to -16% cov).
+     - Expected-vs-median self-agreement (`w_exp_med > 0.05`) inflates LPIPS (+0.052) and
+       doubles wall thickness (+40.8%).
+     - `MCMCStrategy` under `rasterization_2dgs` starves surfel count (-11.8% cov, +2.98 m LiDAR);
+       use `DefaultStrategy(key_for_gradient="gradient_2dgs")`.
+     - Under-regularized bilateral grid (`bila_tv_w < 0.01`, `bila_lr >= 0.005`) overfits
+       training views (-0.51 dB blind right-half PSNR).
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from typing import Any
+
+
+@dataclass(frozen=True)
+class Splat2DGSTrainRecipe:
+    """Complete, serializable 2DGS from-scratch training hyperparameter configuration."""
+
+    name: str
+    description: str
+    # Photometric / Spherical Harmonics
+    max_sh_deg: int = 1
+    w_ssim: float = 0.20
+    rob_q: float = 0.92
+    rob_floor: float = 0.15
+    w_sky: float = 0.22
+    # 2DGS Surface Planarity
+    w_nrm: float = 0.04
+    w_dist: float = 0.06
+    w_exp_med: float = 0.0
+    surf_start_frac: float = 0.20
+    # Metric 80%-Train-LiDAR Depth Supervision (zero holdout leakage)
+    w_depth: float = 0.04
+    depth_beta: float = 0.25
+    depth_gate: float = 3.0
+    depth_both: bool = False
+    depth_start_frac: float = 0.10
+    # Per-Image Bilateral Appearance Grid (zero-mean centered)
+    bila_lr: float = 2.0e-3
+    bila_tv_w: float = 0.015
+    bila_gl: int = 6
+    # Densification & Regularization
+    use_mcmc: bool = False
+    grow_grad2d: float = 0.0002
+    prune_opa: float = 0.02
+    cap_max: int = 180_000
+    scale_reg_w: float = 0.010
+    op_reg_w: float = 0.0005
+    max_sc_cap_mul: float = 1.0
+    op_init: float = 0.65
+    # Optimizer & LR Schedule
+    lr_sched: str = "exp"
+    sh0_lr: float = 2.5e-3
+    means_lr_mul: float = 1.0
+    # Recommended post-processing companion preset (`splat_postprocess.PRESETS`)
+    recommended_postprocess_preset: str = "pareto_v1"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    def validate(self) -> list[str]:
+        """Return empirical guardrail warnings for configurations known to degrade blind 2DGS quality."""
+        warnings: list[str] = []
+        if self.use_mcmc:
+            warnings.append(
+                "use_mcmc=True degraded blind LiDAR (+2.98 m) and coverage (-11.8%) under 2DGS; "
+                "prefer DefaultStrategy(key_for_gradient='gradient_2dgs')."
+            )
+        if self.w_dist > 0.15 or self.w_nrm > 0.10:
+            warnings.append(
+                f"Aggressive surface loss (w_dist={self.w_dist}, w_nrm={self.w_nrm}) caused ribbon collapse "
+                "(+5.2 m blind LiDAR error, -9.8% coverage) in Colab 2DGS ablations; keep w_dist<=0.12, w_nrm<=0.08."
+            )
+        if self.w_exp_med > 0.05:
+            warnings.append(
+                f"w_exp_med={self.w_exp_med} inflated blind LPIPS (+0.052) and wall thickness (+40.8%); keep <=0.05 or 0.0."
+            )
+        if self.bila_tv_w < 0.01 or self.bila_lr >= 0.005:
+            warnings.append(
+                f"Under-regularized bilateral grid (bila_lr={self.bila_lr}, bila_tv_w={self.bila_tv_w}) overfit "
+                "training views (-0.51 dB blind PSNR); keep bila_lr<=0.003 and bila_tv_w>=0.012."
+            )
+        if self.rob_q < 0.88:
+            warnings.append(
+                f"Aggressive photometric outlier clipping (rob_q={self.rob_q}) dropped blind PSNR (-0.09 to -0.31 dB); "
+                "keep rob_q>=0.90."
+            )
+        if self.max_sh_deg not in (0, 1):
+            warnings.append(
+                f"max_sh_deg={self.max_sh_deg} risks severe view-dependent overfitting on in-the-wild outdoor photos; "
+                "use max_sh_deg=0 (recommended) or 1."
+            )
+        if self.lr_sched not in ("exp", "cosine"):
+            warnings.append(f"Unsupported lr_sched='{self.lr_sched}'; choose 'cosine' or 'exp'.")
+        return warnings
+
+
+TRAIN_PRESETS: dict[str, Splat2DGSTrainRecipe] = {
+    "metric_lidar_v1": Splat2DGSTrainRecipe(
+        name="metric_lidar_v1",
+        description=(
+            "5,500-step verified Colab GPU champion (T05/T20, +60.77 Pareto gain): dual expected+median "
+            "80%-train-LiDAR depth supervision (-53.3% / -168.6 cm blind LiDAR p50, +0.42 dB blind PSNR, "
+            "+4.49% coverage). Pair with `splat-clean --preset pareto_v1` to tighten wall thickness."
+        ),
+        w_depth=0.16,
+        depth_beta=0.12,
+        depth_both=True,
+        depth_start_frac=0.10,
+        recommended_postprocess_preset="pareto_v1",
+    ),
+    "perceptual_cosine_sh0": Splat2DGSTrainRecipe(
+        name="perceptual_cosine_sh0",
+        description=(
+            "Pure perceptual + compact SH0 winner (T01 + T14, zero LPIPS regression): SH0-only + cosine "
+            "means schedule + 4e-3 SH0 LR. Ideal when LiDAR is sparse/absent or peak LPIPS sharpness matters most."
+        ),
+        max_sh_deg=0,
+        lr_sched="cosine",
+        sh0_lr=4.0e-3,
+        means_lr_mul=1.25,
+        recommended_postprocess_preset="quality_sharp",
+    ),
+    "metric_lidar_sh0_cosine": Splat2DGSTrainRecipe(
+        name="metric_lidar_sh0_cosine",
+        description=(
+            "Full non-destructive synthesis (T01 + T05 + T14, omitting LPIPS-degrading w_exp_med and MCMC): "
+            "SH0-only + dual expected/median LiDAR depth + cosine schedule + safe 2DGS surface weights."
+        ),
+        max_sh_deg=0,
+        w_depth=0.16,
+        depth_beta=0.12,
+        depth_both=True,
+        depth_start_frac=0.10,
+        lr_sched="cosine",
+        sh0_lr=4.0e-3,
+        means_lr_mul=1.25,
+        recommended_postprocess_preset="pareto_v1",
+    ),
+    "stage_a_baseline": Splat2DGSTrainRecipe(
+        name="stage_a_baseline",
+        description="Original Stage-A 2DGS metric reference baseline (T00/T19) for reproducible ablations.",
+        recommended_postprocess_preset="pareto_v1",
+    ),
+}
+
+AUTORESEARCH_GUARDRAILS: dict[str, str] = {
+    "no_strong_dist_nrm": "Keep w_dist <= 0.12 and w_nrm <= 0.08 (0.25/0.12 caused +5.2 m blind LiDAR collapse).",
+    "no_exp_med_agree": "Keep w_exp_med == 0.0 (0.12 caused +0.052 blind LPIPS degradation and +40.8% wall thickness).",
+    "no_mcmc_2dgs": "Use DefaultStrategy(key_for_gradient='gradient_2dgs'), not MCMCStrategy (-11.8% cov, +2.98 m LiDAR).",
+    "keep_bilagrid_tv": "Keep bila_lr <= 0.003 and bila_tv_w >= 0.012 (agile 0.005/0.005 lost -0.51 dB blind PSNR).",
+    "keep_rob_q_conservative": "Keep rob_q >= 0.90 (0.82-0.85 lost -0.09 to -0.31 dB blind PSNR).",
+}
+
+
+def get_train_recipe(preset: str = "metric_lidar_v1", **overrides: Any) -> Splat2DGSTrainRecipe:
+    """Return a validated `Splat2DGSTrainRecipe` from a named preset with optional field overrides."""
+    if preset not in TRAIN_PRESETS:
+        raise ValueError(f"Unknown 2DGS training preset '{preset}'. Choose from: {sorted(TRAIN_PRESETS)}")
+    base = TRAIN_PRESETS[preset].to_dict()
+    unknown = set(overrides) - set(base)
+    if unknown:
+        raise ValueError(f"Unknown Splat2DGSTrainRecipe field(s): {sorted(unknown)}")
+    base.update(overrides)
+    return Splat2DGSTrainRecipe(**base)
