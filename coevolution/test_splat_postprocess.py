@@ -106,7 +106,16 @@ def test_splat_train_recipes_and_guardrails(tmp_path: Path):
         recipe = get_train_recipe(name)
         assert recipe.validate() == [], f"Preset {name} triggered unexpected warnings: {recipe.validate()}"
 
-    # Verified Track #5-b 4-landmark overall champion (`metric_lidar_v4`, default)
+    # Verified Track #7-b 4-landmark default champion (`metric_lidar_v5`: v4 + pure 3-scale MS-SSIM at full 0.35->0.05 depth)
+    v5 = get_train_recipe()
+    assert v5.name == "metric_lidar_v5" and v5.use_ms_ssim is True
+    assert v5.max_sh_deg == 0 and v5.lr_sched == "exp" and v5.sh0_lr == 3.5e-3
+    assert v5.depth_w_early == 0.35 and v5.depth_w_late == 0.05 and v5.w_grad == 0.12
+    assert v5.zbuf_dedup_seed_m == 0.15 and v5.midtrain_snap is True and v5.midtrain_snap_fracs == (0.40, 0.65, 0.82)
+    assert v5.recommended_postprocess_preset == "pareto_v2"
+    assert v5.validate() == []
+
+    # Verified Track #5-b 4-landmark champion (`metric_lidar_v4`)
     v4 = get_train_recipe("metric_lidar_v4")
     assert v4.max_sh_deg == 0 and v4.lr_sched == "exp" and v4.sh0_lr == 3.5e-3
     assert v4.zbuf_dedup_seed_m == 0.15 and v4.midtrain_snap is True

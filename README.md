@@ -151,8 +151,8 @@ python3 coevolution/cli.py marso-handoff \
 # Tune or re-apply albedo & PBR drift guards on saved marso_*_raw.png at $0 API cost
 python3 coevolution/cli.py reapply-guard --out-dir <out_dir>/stage3_4k
 
-# $0 Colab-autoresearched 2DGS training recipe presets & anti-pattern guardrails (default: metric_lidar_v4)
-python3 coevolution/cli.py splat-recipe --preset metric_lidar_v4 --out <out_dir>/train_recipe.json
+# $0 Colab-autoresearched 2DGS training recipe presets & anti-pattern guardrails (default: metric_lidar_v5)
+python3 coevolution/cli.py splat-recipe --preset metric_lidar_v5 --out <out_dir>/train_recipe.json
 
 # $0 Colab-autoresearched 2DGS splat post-processing (pareto_v2: -21.2% WT, +0.4 cm LiDAR, +0.016 dB PSNR, -31.3% MB)
 python3 coevolution/cli.py splat-clean --ply <in_2dgs.ply> --out-ply <clean.ply> --out-npz <clean_q.npz> --preset pareto_v2
@@ -172,7 +172,8 @@ Across **130+ Karpathy-style Colab GPU autoresearch experiments** spanning **6 t
 | Track | Preset / Champion | Primary Blind Geometry | Blind Photometry / Topology | Footprint / Cohesion |
 | --- | --- | --- | --- | --- |
 | **1440px + SegFormer-B2 (NYPL L4)** | **`metric_lidar_v3_perceptual`** + `pareto_v1` | **`0.621 m` blind LiDAR (`-29.3 cm` vs 15k base, `-1.6 cm` vs `v2`)** | **`16.04 dB` PSNR (`+0.38 dB` vs `v2`), `-0.0203` LPIPS vs `v2`** | **`-24.3%` MB (`3.43 MB`), `92.1%` TSDF mesh** |
-| **Track #7 (4-LM Verified)** | **`metric_lidar_v4_perceptual`** + `pareto_v2` *(on `v4`)* | **`+1.41` raw / `+2.73` clean Pareto** · `0.386 m` Flatiron / `0.325 m` Haughwout mesh | **`+0.126 dB` PSNR (`+0.321 dB` Flatiron), `-0.0047` LPIPS**, `+0.95%` cov | **`-1.8%` clean WT (`0.310`)**, `v4` stays mesh default (`0.456 m`) |
+| **Track #7-b (4-LM Verified)** | **`metric_lidar_v5`** *(default, `v4` + 3-scale MS-SSIM)* | **`+1.61` raw / `+0.54` clean Pareto** · `-1.35 cm` clean p50 (`-8.3 cm` Gug), **`-11.1 cm` raw / `-8.8 cm` clean p90** | **`+0.105 dB` raw / `+0.062 dB` clean PSNR**, **`+1.16%` cov** | **`+9.0%` TSDF main comp (`76.5%` v1 / `78.7%` v2; Gug `+27.5%` v1)** |
+| **Track #7 (4-LM Verified)** | **`metric_lidar_v4_perceptual`** + `pareto_v2` *(on `v4`)* | **`+1.41` raw / `+2.73` clean Pareto** · `0.386 m` Flatiron / `0.325 m` Haughwout mesh | **`+0.126 dB` PSNR (`+0.321 dB` Flatiron), `-0.0047` LPIPS**, `+0.95%` cov | **`-1.8%` clean WT (`0.310`)**, `v5` stays geometry/mesh default |
 | **Track #5-b (4-LM Verified)** | **`metric_lidar_v4`** + **`pareto_v2`** *(on top of `v2`)* | **`+3.71` raw / `+3.96` clean Pareto** · `0.456 m` 4-LM mesh (`78.7%` main) | **`+0.186 dB` clean PSNR** (`+0.317 dB` Flatiron), **`-13.7 cm` NYPL p90** | **`-7.3%` clean WT (`0.316`), `-21.3%` raw MB** |
 | **Track #6 (4-Unseen L4 7.5k)** | **`metric_lidar_v3_perceptual`** *(on top of `v2`)* | **`0.798 m` unseen mesh (`-2.8 cm`), `0.937 m` splat** | **`-0.0078` unseen LPIPS (`-0.0141` sweep)**, `-6.3%` shadows | **`-20.2%` raw SH0 MB**, pure-math |
 | **Track #5 (4-LM Verified)** | `metric_lidar_v3` + `pareto_v2` *(mesh-priority)* | **`0.707 m` clean splat (`-2.9 cm`) · `0.480 m` mesh (`-2.6 cm`)** | `-12.3 cm` LiDAR p90, `+0.26%` cov | `-5.0%` clean WT, `76.4%` main comp |

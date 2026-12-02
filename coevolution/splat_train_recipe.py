@@ -147,6 +147,45 @@ class Splat2DGSTrainRecipe:
 
 
 TRAIN_PRESETS: dict[str, Splat2DGSTrainRecipe] = {
+    "metric_lidar_v5": Splat2DGSTrainRecipe(
+        name="metric_lidar_v5",
+        description=(
+            "Track #7-b 4-landmark verified default champion (U01/V8, +4.77 sweep / +1.61 raw / +0.54 clean "
+            "Pareto ON TOP OF metric_lidar_v4 across Guggenheim, NYPL, Flatiron Wedge & Haughwout at 5,500 "
+            "steps, passing all guardrails): adds pure 3-scale masked MS-SSIM (`use_ms_ssim=True`) directly "
+            "onto metric_lidar_v4 while keeping full annealed LiDAR depth (`0.35->0.05`), `lr_sched='exp'`, "
+            "`sh0_lr=3.5e-3`, `ps_dedup_15`, and 3-stage gentle planar snap (40%/65%/82%). Delivers +0.105 dB "
+            "raw / +0.062 dB clean PSNR (+0.233 dB Haughwout, +0.122 dB Flatiron), +1.16% raw / +1.14% clean "
+            "coverage, -1.35 cm clean LiDAR p50 (-8.3 cm Guggenheim), -11.1 cm raw / -8.8 cm clean LiDAR p90, "
+            "and +9.0% TSDF main-component cohesion (67.4% -> 76.5% v1; Guggenheim 30.2% -> 57.7% v1 / 41.9% -> 61.2% v2)."
+        ),
+        max_sh_deg=0,
+        sh0_lr=3.5e-3,
+        lr_sched="exp",
+        dense_lidar_seed=True,
+        init_pca_normals=True,
+        zbuf_dedup_seed_m=0.15,
+        w_depth=0.35,
+        depth_w_early=0.35,
+        depth_w_late=0.05,
+        depth_anneal_start=0.50,
+        depth_beta=0.08,
+        depth_gate=4.5,
+        depth_both=True,
+        depth_start_frac=0.10,
+        fine_zbuf=True,
+        use_ms_ssim=True,
+        bila_freeze_frac=0.12,
+        bila_tv_w=0.025,
+        soft_op_decay=True,
+        cap_max=240_000,
+        w_grad=0.12,
+        midtrain_snap=True,
+        midtrain_snap_fracs=(0.40, 0.65, 0.82),
+        midtrain_snap_alpha=0.38,
+        midtrain_snap_max_m=0.16,
+        recommended_postprocess_preset="pareto_v2",
+    ),
     "metric_lidar_v4": Splat2DGSTrainRecipe(
         name="metric_lidar_v4",
         description=(
@@ -411,11 +450,11 @@ AUTORESEARCH_GUARDRAILS: dict[str, str] = {
     "no_cosine_with_soft_op_decay": "Do not combine lr_sched='cosine' with soft_op_decay=True (T01/T08 inflated raw wall thickness +25.7%).",
     "no_midtrain_reseed_injection": "Do not inject new surfels mid-training via alpha-gap LiDAR reseeding (Track #6 G01/G02/G05/G07 lost -0.22 to -0.54 dB PSNR and -3.3% to -5.5% cov even at cap_max=300k).",
     "keep_midtrain_snap_planarity_042": "Keep mid-training planar snap planarity_thr around 0.42 (tightening to 0.32 regressed 4-LM 5.5k-step blind LiDAR +2.6 cm and TSDF mesh +3.2 cm: 0.463 m -> 0.495 m).",
-    "keep_depth_w_035_for_curved_mesh": "Keep depth_w_early=0.35 / depth_w_late=0.05 (metric_lidar_v4 default) when TSDF mesh cohesion on curved facades matters: Track #7 U04 (0.25->0.02) won +2.73 clean Pareto (+0.126 dB PSNR, -0.0047 LPIPS) but drifted +2.6 cm 4-LM blind LiDAR and dropped Guggenheim TSDF main comp (62.4% -> 30.0%); pure use_ms_ssim=True at 0.35->0.05 (U01) improved both -5.5 cm LiDAR and +0.15 dB PSNR in the 2.2k sweep.",
+    "keep_depth_w_035_for_curved_mesh": "Keep depth_w_early=0.35 / depth_w_late=0.05 (metric_lidar_v5 default) when TSDF mesh cohesion on curved facades matters: Track #7 U04 (0.25->0.02) won +2.73 clean Pareto (+0.126 dB PSNR, -0.0047 LPIPS) but drifted +2.6 cm 4-LM blind LiDAR and dropped Guggenheim TSDF main comp (62.4% -> 30.0%); keeping 0.35->0.05 with pure 3-scale MS-SSIM (metric_lidar_v5 / U01) beat v4 at 5,500 steps on PSNR (+0.105/+0.062 dB), blind LiDAR (-1.35 cm p50, -11.1/-8.8 cm p90), coverage (+1.14%), and TSDF main-component cohesion (+9.0% v1, Guggenheim 30.2% -> 57.7%).",
 }
 
 
-def get_train_recipe(preset: str = "metric_lidar_v4", **overrides: Any) -> Splat2DGSTrainRecipe:
+def get_train_recipe(preset: str = "metric_lidar_v5", **overrides: Any) -> Splat2DGSTrainRecipe:
     """Return a validated `Splat2DGSTrainRecipe` from a named preset with optional field overrides."""
     if preset not in TRAIN_PRESETS:
         raise ValueError(f"Unknown 2DGS training preset '{preset}'. Choose from: {sorted(TRAIN_PRESETS)}")
