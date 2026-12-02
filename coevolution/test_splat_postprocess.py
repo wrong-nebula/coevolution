@@ -585,3 +585,138 @@ def test_two_pass_isotropic_visual_hull_and_soft_consensus():
     assert mstats_vh["n_verts"] == len(verts_vh) and mstats_vh["n_faces"] == len(faces_vh)
     v_ctr = verts_vh.mean(axis=0)
     assert float(np.linalg.norm(v_ctr - np.array([0.0, 0.0, 1.2]))) < 0.12
+
+
+def test_colored_tsdf_hole_fill_and_splat_to_marso_cli(tmp_path):
+    """Verify colored TSDF fusion, interior hole-filling (skipping silhouette), binary PLY, and splat-to-marso CLI."""
+    from cli import build_parser
+    from splat_mesh_extract import (
+        extract_colored_mesh_from_tsdf_views,
+        fill_small_mesh_holes,
+        save_mesh_obj,
+        save_mesh_ply,
+    )
+    from splat_to_marso import render_2dgs_rgb_depth_cpu
+
+    # 1. CLI parsers for splat-mesh new flags + splat-to-marso turnkey command
+    parser = build_parser()
+    args_m = parser.parse_args([
+        "splat-mesh", "--depth-npz", "d.npz", "--out-obj", "m.obj",
+        "--out-ply", "m.ply", "--fill-holes-max-diam", "3.5",
+    ])
+    assert args_m.out_ply == "m.ply" and args_m.fill_holes_max_diam == 3.5
+
+    args_s2m = parser.parse_args([
+        "splat-to-marso", "--ply", "in.ply", "--poses", "poses.json",
+        "--out-dir", "out", "--prompt", "Beaux-Arts terracotta facade",
+    ])
+    assert args_s2m.command == "splat-to-marso"
+    assert args_s2m.live_marso is False
+    assert args_s2m.mesh_preset == "cohesive_wide_v2"
+
+    # 2. Interior hole-filling seals a 1x1 window cutout while skipping the outer 5x5 boundary loop
+    xs = np.arange(6, dtype=np.float32)
+    zs = np.arange(6, dtype=np.float32)
+    verts_grid = np.array([[x, 0.0, z] for z in zs for x in xs], dtype=np.float32)
+    vcols_grid = np.tile(np.array([[0.82, 0.55, 0.43]], dtype=np.float32), (len(verts_grid), 1))
+    faces_grid = []
+    for iz in range(5):
+        for ix in range(5):
+            if ix == 2 and iz == 2:
+                continue  # 1m x 1m window cutout (diam = sqrt(2) = 1.414m)
+            v00 = iz * 6 + ix
+            v10 = iz * 6 + ix + 1
+            v01 = (iz + 1) * 6 + ix
+            v11 = (iz + 1) * 6 + ix + 1
+            faces_grid.append([v00, v10, v11])
+            faces_grid.append([v00, v11, v01])
+    faces_grid = np.asarray(faces_grid, dtype=np.int32)
+    vf, ff, cf, hstats = fill_small_mesh_holes(
+        verts_grid, faces_grid, vert_colors=vcols_grid, max_loop_diam_m=2.5, max_loop_verts=32
+    )
+    assert hstats["loops_found"] == 2
+    assert hstats["holes_filled"] == 1
+    assert hstats["outer_loop_diam_m"] > 6.5
+    assert len(ff) == len(faces_grid) + 4  # 4-edge loop -> centroid + 4 triangles
+    assert cf is not None and cf.shape == (len(vf), 3)
+    assert np.allclose(cf[-1], np.array([0.82, 0.55, 0.43], dtype=np.float32), atol=1e-4)
+
+    # 3. Colored TSDF fusion recovers terracotta wall color & exports binary colored PLY + OBJ
+    H, W = 64, 64
+    K = np.array([[64.0, 0.0, 32.0], [0.0, 64.0, 32.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+    us, vs = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32))
+    views = []
+    for ang_deg in (-20.0, 0.0, 20.0):
+        ang = np.deg2rad(ang_deg)
+        cam_pos = np.array([4.0 * np.sin(ang), -4.0 * np.cos(ang), 1.0], dtype=np.float32)
+        fwd = np.array([0.0, 0.0, 1.0], dtype=np.float32) - cam_pos
+        fwd /= np.linalg.norm(fwd)
+        right = np.cross(fwd, np.array([0.0, 0.0, 1.0], dtype=np.float32))
+        right /= np.linalg.norm(right)
+        down = np.cross(fwd, right)
+        R = np.stack([right, down, fwd], axis=0)
+        w2c = np.eye(4, dtype=np.float32)
+        w2c[:3, :3] = R
+        w2c[:3, 3] = -R @ cam_pos
+        # Intersect rays with vertical wall y = 0, x in [-1.5, 1.5], z in [0.0, 2.0]
+        rays_c = np.stack([(us - K[0, 2]) / K[0, 0], (vs - K[1, 2]) / K[1, 1], np.ones_like(us)], axis=-1)
+        rays_w = rays_c @ R  # R^T @ ray_c
+        t = (0.0 - cam_pos[1]) / np.where(np.abs(rays_w[..., 1]) > 1e-5, rays_w[..., 1], 1e-5)
+        hit = cam_pos[None, None, :] + t[..., None] * rays_w
+        valid = (t > 0.5) & (np.abs(hit[..., 0]) <= 1.5) & (hit[..., 2] >= 0.0) & (hit[..., 2] <= 2.0)
+        depth = np.where(valid, t, 0.0).astype(np.float32)
+        alpha = np.where(valid, 1.0, 0.0).astype(np.float32)
+        rgb = np.zeros((H, W, 3), dtype=np.float32)
+        rgb[valid] = np.array([0.82, 0.47, 0.35], dtype=np.float32)
+        views.append({"z_med": depth, "alpha": alpha, "rgb": rgb, "K": K, "w2c": w2c})
+
+    cv, cf_m, cc_m, cstats = extract_colored_mesh_from_tsdf_views(
+        views,
+        np.array([-1.7, -0.5, -0.1], dtype=np.float32),
+        np.array([1.7, 0.5, 2.1], dtype=np.float32),
+        preset="cohesive_wide_v2",
+        voxel_size=0.08,
+        trunc_voxels=5.0,
+        fill_holes_max_diam_m=0.8,
+    )
+    assert len(cv) > 50 and len(cf_m) > 80
+    assert cc_m is not None and cc_m.shape == (len(cv), 3)
+    mean_rgb = cc_m.mean(axis=0)
+    assert mean_rgb[0] > 0.70 and 0.35 < mean_rgb[1] < 0.60 and 0.25 < mean_rgb[2] < 0.48
+    assert cstats["has_vertex_colors"] is True
+
+    ply_out = tmp_path / "colored_wall.ply"
+    obj_out = tmp_path / "colored_wall.obj"
+    save_mesh_ply(cv, cf_m, ply_out, vert_colors=cc_m)
+    save_mesh_obj(cv, cf_m, obj_out, vert_colors=cc_m)
+    assert ply_out.exists() and ply_out.stat().st_size > 500
+    assert b"property uchar red" in ply_out.read_bytes()[:400]
+    first_v_line = [ln for ln in obj_out.read_text().splitlines() if ln.startswith("v ")][0]
+    assert len(first_v_line.split()) == 7  # v x y z r g b
+
+    # 4. Single-pass 2DGS RGB+depth rasterizer (C++17 or NumPy fallback) produces valid depth & terracotta RGB
+    surf_pts = np.stack([
+        np.repeat(np.linspace(-1.0, 1.0, 9), 9),
+        np.zeros(81),
+        np.tile(np.linspace(0.2, 1.8, 9), 9),
+    ], axis=-1).astype(np.float32)
+    # 2DGS normal is local +Z (column 2 of R); rotate local +Z to face -Y (toward camera at y=-4)
+    # Rx(+90 deg): [w, x, y, z] = [cos(45), sin(45), 0, 0] -> R[:, 2] = [0, -1, 0]
+    q_face = np.array([[np.sqrt(0.5), np.sqrt(0.5), 0.0, 0.0]], dtype=np.float32)
+    sp_dict = {
+        "means": surf_pts,
+        "quats": np.tile(q_face, (len(surf_pts), 1)),
+        "scales": np.log(np.tile(np.array([[0.22, 0.22, 0.01]], dtype=np.float32), (len(surf_pts), 1))),
+        "opacities": np.full(len(surf_pts), 3.0, dtype=np.float32),  # sigmoid(3.0) = 0.953
+        "sh0": np.tile(((np.array([[0.82, 0.48, 0.35]], dtype=np.float32) - 0.5) / 0.28209479177387814), (len(surf_pts), 1)),
+    }
+    rgb_r, z_med_r, _z_exp_r, alpha_r, _cos_r = render_2dgs_rgb_depth_cpu(
+        sp_dict, views[1]["w2c"], views[1]["K"], W, H
+    )
+    valid_r = alpha_r > 0.5
+    assert int(valid_r.sum()) > 200
+    med_z = float(np.median(z_med_r[valid_r]))
+    assert abs(med_z - 4.0) < 0.25
+    med_r = float(np.median(rgb_r[valid_r, 0]))
+    assert med_r > 0.72
+

@@ -83,7 +83,7 @@ Across subsequent generations, painted ornament is promoted into real 3D geometr
 | **Vehicle** | 1980s Group B Rally Coupe | `full_sphere` | `6,209` tris (`5.35%`) | `59.4%` (`487 px/m`) | `0.999` | `0` |
 | **Curved SDS Furniture** | Molded-Walnut Lounge Chair | `full_sphere` | `7.01%` area | `67.5%` (`1,932 px/m`) | `1.000` | `0` |
 | **Real Street-View TSDF** | NYPL Facade (`77.9 m`, 1440px) | `ground_overhang` | `0` *(open shell preserved)* | `58.0%` (`49.7 px/m`) | `1.000` | `7 / 42k` (`0.017%`) |
-| **Real Street-View TSDF** | Flatiron Wedge (`93.6 m`, `cohesive_wide_v2`) | `ground_overhang` | `69` (`0.05%`, shell kept) | `47.6%` (`21.8 px/m`) | `1.001` | **`0 / 55k` (`0.000%`)** |
+| **Real Street-View TSDF** | Flatiron Wedge (`93.6 m`, `splat-to-marso` watertight) | `ground_overhang` | `1` *(watertight, `0` NM edges)* | `54.4%` (`20.3 px/m`, colored atlas) | `1.003` | **`3 / 50k` (`0.006%`)** |
 
 ---
 
@@ -157,8 +157,15 @@ python3 coevolution/cli.py splat-recipe --preset metric_lidar_v5 --out <out_dir>
 # $0 Colab-autoresearched 2DGS splat post-processing (pareto_v2: -21.2% WT, +0.4 cm LiDAR, +0.016 dB PSNR, -31.3% MB)
 python3 coevolution/cli.py splat-clean --ply <in_2dgs.ply> --out-ply <clean.ply> --out-npz <clean_q.npz> --preset pareto_v2
 
-# $0 Colab-autoresearched Track #3 2DGS -> Mesh TSDF extraction (default: cohesive_wide_v2, -13.1 cm vs v1, -198 fewer shards)
-python3 coevolution/cli.py splat-mesh --depth-npz <views_depth.npz> --out-obj <mesh.obj> --preset cohesive_wide_v2
+# $0 Colab-autoresearched Track #3 2DGS -> Colored Hole-Filled Mesh TSDF extraction (default: cohesive_wide_v2)
+python3 coevolution/cli.py splat-mesh --depth-npz <views_depth.npz> --out-obj <mesh.obj> --out-ply <colored.ply> --fill-holes-max-diam 10.0 --preset cohesive_wide_v2
+
+# Turnkey $0 2DGS Splat -> pareto_v2 -> Colored Hole-Filled TSDF -> Watertight Stage-2 Blend -> Audit -> Marso Dry-Run
+python3 coevolution/cli.py splat-to-marso \
+  --ply <in_2dgs.ply> \
+  --poses <calibrated_poses_metric.json> \
+  --out-dir <out_dir>/splat_to_marso \
+  --prompt "<architectural material description>"
 ```
 
 ---
@@ -172,6 +179,7 @@ Across **130+ Karpathy-style Colab GPU autoresearch experiments** spanning **6 t
 | Track | Preset / Champion | Primary Blind Geometry | Blind Photometry / Topology | Footprint / Cohesion |
 | --- | --- | --- | --- | --- |
 | **1440px + SegFormer-B2 (NYPL L4)** | **`metric_lidar_v3_perceptual`** + `pareto_v1` | **`0.621 m` blind LiDAR (`-29.3 cm` vs 15k base, `-1.6 cm` vs `v2`)** | **`16.04 dB` PSNR (`+0.38 dB` vs `v2`), `-0.0203` LPIPS vs `v2`** | **`-24.3%` MB (`3.43 MB`), `92.1%` TSDF mesh** |
+| **Track #8 (4-Unseen 5.5k)** | **`metric_lidar_v5`** *(default verified across 8 NYC LMs)* | **`0.919 m` unseen splat · `0.739 m` v1 / `0.811 m` v2 mesh** | `11.59 dB` PSNR · `0.5238` LPIPS · `64.2%` cov (`bila648` optional: `-0.0054` LPIPS, `-2.8 cm` mesh, `+4.2 cm` splat) | **`81.1%` v2 main comp (`+7.6%` over v1 across all 4 unseen topologies)** |
 | **Track #7-b (4-LM Verified)** | **`metric_lidar_v5`** *(default, `v4` + 3-scale MS-SSIM)* | **`+1.61` raw / `+0.54` clean Pareto** · `-1.35 cm` clean p50 (`-8.3 cm` Gug), **`-11.1 cm` raw / `-8.8 cm` clean p90** | **`+0.105 dB` raw / `+0.062 dB` clean PSNR**, **`+1.16%` cov** | **`+9.0%` TSDF main comp (`76.5%` v1 / `78.7%` v2; Gug `+27.5%` v1)** |
 | **Track #7 (4-LM Verified)** | **`metric_lidar_v4_perceptual`** + `pareto_v2` *(on `v4`)* | **`+1.41` raw / `+2.73` clean Pareto** · `0.386 m` Flatiron / `0.325 m` Haughwout mesh | **`+0.126 dB` PSNR (`+0.321 dB` Flatiron), `-0.0047` LPIPS**, `+0.95%` cov | **`-1.8%` clean WT (`0.310`)**, `v5` stays geometry/mesh default |
 | **Track #5-b (4-LM Verified)** | **`metric_lidar_v4`** + **`pareto_v2`** *(on top of `v2`)* | **`+3.71` raw / `+3.96` clean Pareto** · `0.456 m` 4-LM mesh (`78.7%` main) | **`+0.186 dB` clean PSNR** (`+0.317 dB` Flatiron), **`-13.7 cm` NYPL p90** | **`-7.3%` clean WT (`0.316`), `-21.3%` raw MB** |
@@ -219,7 +227,10 @@ coevolution/
   local_mapanything.py       # Calibrated MapAnything metric depth, consistency & sculpting guides
   blender_backend.py         # Persistent Blender 5.x worker backend & Catmull-Clark SDS primitives
   marso_handoff.py           # Stage 3 Blender -> Marso 4K PBR handoff, interior culler & drift guards
-  splat_postprocess.py       # Colab-autoresearched 2DGS planar manifold snapper, SH1 denoiser & Morton quantizer
+  splat_train_recipe.py      # Colab-autoresearched 2DGS metric training recipes (metric_lidar_v5 default) & guardrails
+  splat_postprocess.py       # Colab-autoresearched 2DGS planar manifold snapper (pareto_v2), SH1 denoiser & Morton quantizer
+  splat_mesh_extract.py      # Colored multi-view TSDF (cohesive_wide_v2), interior hole-filling & binary colored PLY/OBJ export
+  splat_to_marso.py          # Turnkey $0 2DGS -> C++17 RGB+depth -> Watertight Stage-2 Blend -> Stage-3 Marso bridge
   agent_sculptor.py          # Autonomous parametric mesh sculptor
   run_coevolution_v3.mjs     # End-to-end generation loop orchestrator
   village_aerial/            # Multi-building alpine village generator & Fast-SDF GI baker

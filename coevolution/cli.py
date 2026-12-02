@@ -49,6 +49,13 @@ def _run(cmd: list[str], cwd: Path = ROOT) -> int:
     return proc.returncode
 
 
+def _safe_exists(path: Path) -> bool:
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
 def cmd_doctor(_args: argparse.Namespace) -> int:
     conductor = Path(os.environ.get("CONDUCTOR_DIR", Path.home() / "conductor"))
     sam3_ckpt = Path(os.environ.get("SAM3_CKPT", str(conductor / "sam3.pt")))
@@ -91,7 +98,7 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
             "mapanythingPython": ma_py,
             "mapanythingVenvPresent": ma_ready,
             "sam3Checkpoint": str(sam3_ckpt),
-            "sam3CheckpointPresent": sam3_ckpt.exists(),
+            "sam3CheckpointPresent": _safe_exists(sam3_ckpt),
         },
         "apiKeysConfigured": {
             "FAL_KEY": bool(os.environ.get("FAL_KEY")),
@@ -342,6 +349,7 @@ def cmd_stage2_audit(args: argparse.Namespace) -> int:
         min_objects=args.min_objects,
         min_tris=args.min_tris,
         max_poke_throughs=args.max_poke_throughs,
+        allow_open_shell=bool(args.allow_open_shell),
     )
     out = {**audit, "readiness": {"ready": readiness.ready, "score": readiness.score, "reasons": readiness.reasons}}
     print(json.dumps(out, indent=2))
@@ -409,9 +417,38 @@ def cmd_splat_mesh(args: argparse.Namespace) -> int:
     stats = extract_mesh_from_depth_npz(
         args.depth_npz,
         out_obj=args.out_obj or None,
+        out_ply=args.out_ply or None,
         preset=args.preset,
+        fill_holes_max_diam_m=args.fill_holes_max_diam,
     )
     print(json.dumps(stats, indent=2))
+    return 0
+
+
+def cmd_splat_to_marso(args: argparse.Namespace) -> int:
+    sys.path.insert(0, str(COEVO))
+    from splat_to_marso import run_splat_to_marso
+
+    report = run_splat_to_marso(
+        ply_path=args.ply,
+        poses_path=args.poses,
+        out_dir=args.out_dir,
+        prompt=args.prompt,
+        clean_preset=args.clean_preset,
+        mesh_preset=args.mesh_preset,
+        render_scale=args.render_scale,
+        max_calibrated_views=args.max_views,
+        elevated_orbit_views=args.elevated_views,
+        fill_holes_max_diam_m=args.fill_holes_max_diam,
+        target_tris=args.target_tris,
+        solidify_m=args.solidify_m,
+        visibility_mode=args.visibility_mode,
+        atlas_size=args.atlas_size,
+        dry_run=not args.live_marso,
+        render_preview=not args.no_preview,
+        roi_lidar_npz=args.roi_lidar or None,
+    )
+    print(json.dumps(report, indent=2, default=str))
     return 0
 
 
@@ -562,7 +599,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("splat-recipe", help="Export $0 Colab-autoresearched 2DGS training recipe presets and empirical guardrails")
     s.add_argument(
         "--preset",
-        choices=["metric_lidar_v5", "metric_lidar_v4", "metric_lidar_v4_perceptual", "metric_lidar_v3_perceptual", "metric_lidar_v3", "metric_lidar_v3_dedup_seed", "metric_lidar_v2", "metric_lidar_v1", "perceptual_cosine_sh0", "metric_lidar_sh0_cosine", "stage_a_baseline"],
+        choices=["metric_lidar_v5", "metric_lidar_v5_bila648", "metric_lidar_v4", "metric_lidar_v4_perceptual", "metric_lidar_v3_perceptual", "metric_lidar_v3", "metric_lidar_v3_dedup_seed", "metric_lidar_v2", "metric_lidar_v1", "perceptual_cosine_sh0", "metric_lidar_sh0_cosine", "stage_a_baseline"],
         default="metric_lidar_v5",
     )
     s.add_argument("--out", default="", help="Optional output JSON path for the training recipe")
@@ -572,6 +609,8 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("splat-mesh", help="Extract $0 Colab-autoresearched 2DGS -> Mesh via multi-view TSDF + Marching Cubes")
     s.add_argument("--depth-npz", default="", help="Multi-view 2DGS depth bundle .npz (w2c, K, z_med, alpha, roi_min, roi_max)")
     s.add_argument("--out-obj", default="", help="Optional output Wavefront .obj mesh path")
+    s.add_argument("--out-ply", default="", help="Optional output binary colored .ply mesh path")
+    s.add_argument("--fill-holes-max-diam", type=float, default=0.0, help="Seal interior boundary loops up to this diameter in meters (default: 0.0 = off)")
     s.add_argument(
         "--preset",
         choices=["cohesive_wide_v2", "cohesive_wide_v1", "balanced_clean_v1", "precision_cos_v1", "baseline_tsdf"],
@@ -579,6 +618,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     s.add_argument("--list", action="store_true", help="List all Track #3 mesh extraction presets and guardrails")
     s.set_defaults(func=cmd_splat_mesh)
+
+    s = sub.add_parser("splat-to-marso", help="Turnkey $0 2DGS Splat -> Colored Hole-Filled TSDF -> Watertight Stage-2 Blend -> Marso Handoff")
+    s.add_argument("--ply", required=True, help="Input 2DGS binary .ply splat")
+    s.add_argument("--poses", required=True, help="Calibrated poses (.json with views[] or cameras .json/.npz)")
+    s.add_argument("--out-dir", required=True, help="Output directory for cleaned splat, colored mesh, .blend, audit & Marso preflight")
+    s.add_argument("--prompt", default="Weathered historic limestone and terracotta architectural facade with carved cornice and recessed windows")
+    s.add_argument("--clean-preset", choices=["pareto_v2", "pareto_v2_compact", "pareto_v1", "quality_sharp"], default="pareto_v2")
+    s.add_argument("--mesh-preset", choices=["cohesive_wide_v2", "cohesive_wide_v1", "balanced_clean_v1", "precision_cos_v1"], default="cohesive_wide_v2")
+    s.add_argument("--render-scale", type=float, default=0.5, help="Downscale factor for multi-view 2DGS RGB+depth rendering (default: 0.5)")
+    s.add_argument("--max-views", type=int, default=32, help="Max calibrated views to render (default: 32)")
+    s.add_argument("--elevated-views", type=int, default=12, help="Novel elevated 2DGS orbit views to close upper-story grazing gaps (default: 12)")
+    s.add_argument("--fill-holes-max-diam", type=float, default=10.0, help="Fill interior window/shadow hole loops up to this diameter in meters (default: 10.0)")
+    s.add_argument("--target-tris", type=int, default=50000, help="Target pre-solidify Stage-2 triangle budget (default: 50000)")
+    s.add_argument("--solidify-m", type=float, default=0.60, help="Inward-only SOLIDIFY shell thickness in meters for watertight Stage-2 audit (0 = open shell)")
+    s.add_argument("--visibility-mode", choices=["auto", "full_sphere", "ground_overhang"], default="ground_overhang")
+    s.add_argument("--atlas-size", type=int, default=2048)
+    s.add_argument("--roi-lidar", default="", help="Optional lidar_split_80_20.npz to anchor metric ROI bounds")
+    s.add_argument("--no-preview", action="store_true", help="Skip 3-angle Blender colored preview render")
+    s.add_argument("--live-marso", action="store_true", help="Submit live paid Marso 4K PBR retexture (default: $0 --dry-run preflight)")
+    s.set_defaults(func=cmd_splat_to_marso)
 
     return p
 

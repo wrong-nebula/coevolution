@@ -479,10 +479,13 @@ def evaluate_handoff_readiness(
     max_severe_clips: int | None = None,
     max_self_intersections: int | None = None,
     max_poke_throughs: int | None = None,
+    allow_open_shell: bool = False,
 ) -> HandoffReadiness:
     """Decide whether Co-Evolution geometry quality is high enough to switch to Marso 4K PBR."""
     objs = int(audit.get("objects", 0))
     wt = int(audit.get("watertight_objects", 0))
+    clean_shells = int(audit.get("clean_shell_objects", wt))
+    t_junctions = int(audit.get("t_junction_edges", 0))
     tris = int(audit.get("tris", 0))
     comps = int(audit.get("connected_components", 99))
     clips = list(audit.get("severe_clips", []))
@@ -510,7 +513,12 @@ def evaluate_handoff_readiness(
     else:
         reasons.append(f"triangle count {tris} < {min_tris}")
 
-    if wt == objs and objs > 0:
+    if allow_open_shell:
+        if objs > 0 and t_junctions == 0 and clean_shells == objs:
+            checks_passed += 1
+        else:
+            reasons.append(f"non-manifold T-junctions ({t_junctions} edges, {clean_shells}/{objs} clean shells)")
+    elif wt == objs and objs > 0:
         checks_passed += 1
     else:
         reasons.append(f"non-manifold meshes ({wt}/{objs} watertight)")
@@ -2588,7 +2596,10 @@ g_mn = Vector((1e9, 1e9, 1e9))
 g_mx = Vector((-1e9, -1e9, -1e9))
 total_tris = 0
 watertight_objects = 0
+clean_shell_objects = 0
 non_manifold_edges = 0
+boundary_edges = 0
+t_junction_edges = 0
 
 for obj in sorted((o for o in bpy.context.scene.objects if o.type == "MESH"), key=lambda o: o.name):
     if obj.hide_render or obj.hide_viewport:
@@ -2610,8 +2621,14 @@ for obj in sorted((o for o in bpy.context.scene.objects if o.type == "MESH"), ke
 
     val = check_mesh_validity(bm)
     total_tris += len(bm.faces)
+    obj_boundary = sum(1 for e in bm.edges if len(e.link_faces) == 1)
+    obj_tjunc = sum(1 for e in bm.edges if len(e.link_faces) > 2)
+    boundary_edges += obj_boundary
+    t_junction_edges += obj_tjunc
     if val["is_edge_manifold"] and val["is_vertex_manifold"]:
         watertight_objects += 1
+    if obj_tjunc == 0:
+        clean_shell_objects += 1
     non_manifold_edges += int(val["non_manifold_edges"])
 
     coords = [v.co for v in bm.verts]
@@ -2744,13 +2761,17 @@ out = {
     "blend_path": str(Path(cfg["blend_path"]).resolve()),
     "objects": len(parts),
     "watertight_objects": watertight_objects,
+    "clean_shell_objects": clean_shell_objects,
     "non_manifold_edges": non_manifold_edges,
+    "boundary_edges": boundary_edges,
+    "t_junction_edges": t_junction_edges,
     "tris": total_tris,
     "connected_components": 1 if parts else 0,
     "asset_radius_m": round(asset_radius, 4),
     "severe_poke_throughs": severe_poke_throughs,
     "contact_joins": contact_joins,
     "passed": (watertight_objects == len(parts) and len(parts) > 0 and len(severe_poke_throughs) == 0),
+    "passed_open_shell": (clean_shell_objects == len(parts) and len(parts) > 0 and t_junction_edges == 0 and len(severe_poke_throughs) == 0),
     "audit_ms": round((time.perf_counter() - t0) * 1000.0, 2),
 }
 Path(cfg["result_json"]).write_text(json.dumps(out, indent=2))

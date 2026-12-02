@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from scipy.ndimage import convolve
+from scipy.ndimage import convolve, map_coordinates
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 
@@ -350,39 +350,235 @@ def filter_small_components(
     return verts_out, faces_out, int(keep_c.sum()), float(max_c) / max(len(faces_out), 1)
 
 
-def save_mesh_obj(verts: np.ndarray, faces: np.ndarray, path: Path | str) -> Path:
-    """Write a triangle mesh `(verts [V,3], faces [F,3])` to Wavefront `.obj`."""
+def fill_small_mesh_holes(
+    verts: np.ndarray,
+    faces: np.ndarray,
+    *,
+    vert_colors: np.ndarray | None = None,
+    max_loop_verts: int = 180,
+    max_loop_diam_m: float = 5.0,
+    skip_largest_loop: bool = True,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, dict[str, Any]]:
+    """Fill interior boundary hole loops (e.g., dark window/shadow cutouts on street-view TSDF shells).
+
+    Traces consistently oriented boundary half-edge loops, skips the giant outer silhouette loop
+    when `skip_largest_loop=True`, and seals every interior hole with diameter <= `max_loop_diam_m`
+    using centroid-fan / 2-ring triangulation matching the surrounding surface winding.
+    """
+    verts_f = np.asarray(verts, dtype=np.float32)
+    faces_i = np.asarray(faces, dtype=np.int32)
+    cols_f = np.asarray(vert_colors, dtype=np.float32) if vert_colors is not None else None
+    if len(verts_f) == 0 or len(faces_i) == 0 or max_loop_diam_m <= 0.0:
+        return verts_f, faces_i, cols_f, {"loops_found": 0, "holes_filled": 0, "faces_added": 0}
+
+    # Count undirected edge multiplicities to find boundary directed edges
+    e01 = faces_i[:, [0, 1]]
+    e12 = faces_i[:, [1, 2]]
+    e20 = faces_i[:, [2, 0]]
+    dir_edges = np.vstack([e01, e12, e20])
+    undir = np.sort(dir_edges, axis=1)
+    # Encode undirected edges as 64-bit keys
+    n_v = int(len(verts_f))
+    keys = undir[:, 0].astype(np.int64) * max(n_v, 1) + undir[:, 1].astype(np.int64)
+    uniq, idx_first, counts = np.unique(keys, return_index=True, return_counts=True)
+    bnd_idx = idx_first[counts == 1]
+    if len(bnd_idx) == 0:
+        return verts_f, faces_i, cols_f, {"loops_found": 0, "holes_filled": 0, "faces_added": 0}
+
+    # Reverse each boundary half-edge (a->b becomes b->a) so hole-fill triangles keep outward winding
+    bnd_edges = dir_edges[bnd_idx]
+    next_map: dict[int, list[int]] = {}
+    for a, b in bnd_edges:
+        next_map.setdefault(int(b), []).append(int(a))
+
+    visited_edges: set[tuple[int, int]] = set()
+    loops: list[list[int]] = []
+    max_trace_steps = len(bnd_edges) + 16
+    for start_u, nbrs in next_map.items():
+        for start_v in nbrs:
+            if (start_u, start_v) in visited_edges:
+                continue
+            loop = [start_u]
+            cur_u, cur_v = start_u, start_v
+            visited_edges.add((cur_u, cur_v))
+            closed = False
+            for _ in range(max_trace_steps):
+                if cur_v == start_u:
+                    closed = True
+                    break
+                loop.append(cur_v)
+                cands = next_map.get(cur_v, [])
+                nxt = None
+                for cand in cands:
+                    if (cur_v, cand) not in visited_edges:
+                        nxt = cand
+                        break
+                if nxt is None:
+                    break
+                visited_edges.add((cur_v, nxt))
+                cur_u, cur_v = cur_v, nxt
+            if closed and len(loop) >= 3:
+                loops.append(loop)
+
+    if not loops:
+        return verts_f, faces_i, cols_f, {"loops_found": 0, "holes_filled": 0, "faces_added": 0}
+
+    # Compute each loop's 3D bounding-box diagonal; skip the largest outer silhouette loop on open shells
+    diams = []
+    for lp in loops:
+        pts_lp = verts_f[lp]
+        diams.append(float(np.linalg.norm(pts_lp.max(axis=0) - pts_lp.min(axis=0))))
+    largest_idx = int(np.argmax(diams)) if (skip_largest_loop and len(loops) > 1) else -1
+
+    new_verts: list[np.ndarray] = [verts_f]
+    new_cols: list[np.ndarray] = [cols_f] if cols_f is not None else []
+    new_faces: list[np.ndarray] = [faces_i]
+    cur_n = len(verts_f)
+    holes_filled = 0
+    faces_added = 0
+
+    for li, (lp, diam) in enumerate(zip(loops, diams)):
+        if li == largest_idx:
+            continue
+        k = len(lp)
+        if k < 3 or k > max_loop_verts or diam > max_loop_diam_m:
+            continue
+        pts_lp = verts_f[lp]
+        c_xyz = pts_lp.mean(axis=0, keepdims=True).astype(np.float32)
+        c_rgb = cols_f[lp].mean(axis=0, keepdims=True).astype(np.float32) if cols_f is not None else None
+
+        if k >= 8:
+            # 2-ring subdivision (halfway ring + centroid) for clean triangle aspect ratios in xatlas
+            mid_xyz = (0.5 * pts_lp + 0.5 * c_xyz).astype(np.float32)
+            mid_start = cur_n
+            c_idx = cur_n + k
+            new_verts.append(mid_xyz)
+            new_verts.append(c_xyz)
+            if cols_f is not None and c_rgb is not None:
+                mid_rgb = (0.5 * cols_f[lp] + 0.5 * c_rgb).astype(np.float32)
+                new_cols.append(mid_rgb)
+                new_cols.append(c_rgb)
+            cur_n += k + 1
+            ring_f = []
+            for j in range(k):
+                u0, u1 = lp[j], lp[(j + 1) % k]
+                m0, m1 = mid_start + j, mid_start + ((j + 1) % k)
+                ring_f.append((u0, u1, m1))
+                ring_f.append((u0, m1, m0))
+                ring_f.append((m0, m1, c_idx))
+            arr_f = np.asarray(ring_f, dtype=np.int32)
+        else:
+            c_idx = cur_n
+            new_verts.append(c_xyz)
+            if cols_f is not None and c_rgb is not None:
+                new_cols.append(c_rgb)
+            cur_n += 1
+            arr_f = np.asarray([(lp[j], lp[(j + 1) % k], c_idx) for j in range(k)], dtype=np.int32)
+
+        new_faces.append(arr_f)
+        holes_filled += 1
+        faces_added += len(arr_f)
+
+    verts_out = np.vstack(new_verts).astype(np.float32)
+    faces_out = np.vstack(new_faces).astype(np.int32)
+    cols_out = np.vstack(new_cols).astype(np.float32) if cols_f is not None else None
+    return verts_out, faces_out, cols_out, {
+        "loops_found": len(loops),
+        "holes_filled": holes_filled,
+        "faces_added": faces_added,
+        "outer_loop_diam_m": round(diams[largest_idx], 3) if largest_idx >= 0 else 0.0,
+    }
+
+
+def save_mesh_obj(
+    verts: np.ndarray,
+    faces: np.ndarray,
+    path: Path | str,
+    *,
+    vert_colors: np.ndarray | None = None,
+) -> Path:
+    """Write a triangle mesh `(verts [V,3], faces [F,3])` to Wavefront `.obj` (with optional RGB vertex colors)."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    lines = [f"v {x:.5f} {y:.5f} {z:.5f}" for x, y, z in verts]
+    if vert_colors is not None and len(vert_colors) == len(verts):
+        vc = np.clip(np.asarray(vert_colors, dtype=np.float32), 0.0, 1.0)
+        lines = [
+            f"v {x:.5f} {y:.5f} {z:.5f} {r:.4f} {g:.4f} {b:.4f}"
+            for (x, y, z), (r, g, b) in zip(verts, vc)
+        ]
+    else:
+        lines = [f"v {x:.5f} {y:.5f} {z:.5f}" for x, y, z in verts]
     lines.extend(f"f {int(a)+1} {int(b)+1} {int(c)+1}" for a, b, c in faces)
     p.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return p
 
 
-def integrate_tsdf_views(
+def save_mesh_ply(
+    verts: np.ndarray,
+    faces: np.ndarray,
+    path: Path | str,
+    *,
+    vert_colors: np.ndarray | None = None,
+) -> Path:
+    """Write a binary little-endian `.ply` triangle mesh with optional `uchar` RGB vertex colors."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    v = np.asarray(verts, dtype=np.float32)
+    f = np.asarray(faces, dtype=np.int32)
+    has_c = vert_colors is not None and len(vert_colors) == len(v)
+    header_lines = [
+        "ply",
+        "format binary_little_endian 1.0",
+        f"element vertex {len(v)}",
+        "property float x",
+        "property float y",
+        "property float z",
+    ]
+    if has_c:
+        header_lines.extend(["property uchar red", "property uchar green", "property uchar blue"])
+    header_lines.extend([
+        f"element face {len(f)}",
+        "property list uchar int vertex_indices",
+        "end_header\n",
+    ])
+    with open(p, "wb") as fp:
+        fp.write("\n".join(header_lines).encode("ascii"))
+        if has_c:
+            c_u8 = np.clip(np.round(np.asarray(vert_colors, dtype=np.float32) * 255.0), 0, 255).astype(np.uint8)
+            v_dtype = np.dtype([("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("r", "u1"), ("g", "u1"), ("b", "u1")])
+            v_rec = np.empty(len(v), dtype=v_dtype)
+            v_rec["x"], v_rec["y"], v_rec["z"] = v[:, 0], v[:, 1], v[:, 2]
+            v_rec["r"], v_rec["g"], v_rec["b"] = c_u8[:, 0], c_u8[:, 1], c_u8[:, 2]
+            fp.write(v_rec.tobytes())
+        else:
+            fp.write(np.ascontiguousarray(v, dtype="<f4").tobytes())
+        f_dtype = np.dtype([("cnt", "u1"), ("i0", "<i4"), ("i1", "<i4"), ("i2", "<i4")])
+        f_rec = np.empty(len(f), dtype=f_dtype)
+        f_rec["cnt"] = 3
+        f_rec["i0"], f_rec["i1"], f_rec["i2"] = f[:, 0], f[:, 1], f[:, 2]
+        fp.write(f_rec.tobytes())
+    return p
+
+
+def integrate_colored_tsdf_views(
     views: list[dict[str, np.ndarray]],
     roi_min: np.ndarray,
     roi_max: np.ndarray,
     *,
     voxel_size: float = 0.30,
-    trunc_voxels: float = 5.0,
+    trunc_voxels: float = 6.0,
     depth_mode: str = "median",
     agree_tau: float = 0.0,
-    alpha_min: float = 0.50,
+    alpha_min: float = 0.48,
     weight_mode: str = "uniform",
     near_plane: float = 0.25,
     far_plane: float = 250.0,
     max_grid_dim: int = 240,
-) -> tuple[np.ndarray, np.ndarray, float]:
-    """Integrate multi-view 2DGS depth/alpha/normal maps into a truncated signed distance volume.
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, float]:
+    """Integrate multi-view 2DGS depth/alpha/normal (and optional RGB) maps into a colored TSDF volume.
 
-    Each view dict expects:
-      - `w2c`: `[4, 4]` world-to-camera OpenCV matrix (`+Z` forward)
-      - `K`: `[3, 3]` pinhole intrinsics
-      - `z_med`: `[H, W]` median rendered depth (meters)
-      - `alpha`: `[H, W]` accumulated opacity in `[0, 1]`
-      - optional `z_exp` (`[H, W]`), `cos_view` (`[H, W]`), `sky` (`[H, W]` in `{0, 1}`)
+    When views provide `"rgb"` (`[H, W, 3]` float32 `[0, 1]` or uint8 `[0, 255]`), accumulates surface-band
+    RGB (`|sdf| <= 0.65 * trunc`) alongside TSDF weights in a single pass with zero extra rendering.
     """
     rmin = np.asarray(roi_min, dtype=np.float32)
     rmax = np.asarray(roi_max, dtype=np.float32)
@@ -403,6 +599,9 @@ def integrate_tsdf_views(
     n_vox = len(pts_flat)
     tsdf_sum = np.zeros(n_vox, dtype=np.float32)
     w_sum = np.zeros(n_vox, dtype=np.float32)
+    has_rgb = any(("rgb" in vc and vc["rgb"] is not None) for vc in views)
+    rgb_sum = np.zeros((n_vox, 3), dtype=np.float32) if has_rgb else None
+    rgb_w = np.zeros(n_vox, dtype=np.float32) if has_rgb else None
 
     chunk = 500_000
     for vc in views:
@@ -411,6 +610,10 @@ def integrate_tsdf_views(
         H, W = z_med.shape
         z_exp = np.asarray(vc["z_exp"], dtype=np.float32) if "z_exp" in vc and vc["z_exp"] is not None else z_med
         sky = np.asarray(vc["sky"], dtype=np.float32) if "sky" in vc and vc["sky"] is not None else np.zeros((H, W), dtype=np.float32)
+        rgb_map = None
+        if has_rgb and "rgb" in vc and vc["rgb"] is not None:
+            rgb_raw = np.asarray(vc["rgb"])
+            rgb_map = (rgb_raw.astype(np.float32) / 255.0) if rgb_raw.dtype == np.uint8 else np.clip(rgb_raw.astype(np.float32), 0.0, 1.0)
 
         if depth_mode == "expected":
             z_map = z_exp
@@ -458,37 +661,85 @@ def integrate_tsdf_views(
                 continue
             idx = idx[ok_w]
             wi = wi[ok_w]
-            sdf = z_map[vi[ok_w], ui[ok_w]] - z_v[idx]
+            ui_ok, vi_ok = ui[ok_w], vi[ok_w]
+            sdf = z_map[vi_ok, ui_ok] - z_v[idx]
             in_band = sdf > -trunc
             if not np.any(in_band):
                 continue
             idx = idx[in_band]
             wi = wi[in_band]
-            tsdf = np.clip(sdf[in_band] / trunc, -1.0, 1.0)
+            sdf_in = sdf[in_band]
+            tsdf = np.clip(sdf_in / trunc, -1.0, 1.0)
             g_idx = idx + c0
             tsdf_sum[g_idx] += tsdf * wi
             w_sum[g_idx] += wi
+            if rgb_map is not None and rgb_sum is not None and rgb_w is not None:
+                near_surf = np.abs(sdf_in) <= (0.65 * trunc)
+                if np.any(near_surf):
+                    gs = g_idx[near_surf]
+                    ws = wi[near_surf]
+                    rgb_sum[gs] += rgb_map[vi_ok[in_band][near_surf], ui_ok[in_band][near_surf]] * ws[:, None]
+                    rgb_w[gs] += ws
 
     vol_w = w_sum.reshape(nx, ny, nz)
     vol_tsdf = np.where(vol_w > 1e-5, tsdf_sum.reshape(nx, ny, nz) / np.maximum(vol_w, 1e-5), 1.0).astype(np.float32)
+    vol_rgb = None
+    if rgb_sum is not None and rgb_w is not None:
+        rw = rgb_w.reshape(nx, ny, nz)
+        vol_rgb = np.where(rw[..., None] > 1e-5, rgb_sum.reshape(nx, ny, nz, 3) / np.maximum(rw[..., None], 1e-5), 0.5).astype(np.float32)
+    return vol_tsdf, vol_w, vol_rgb, voxel
+
+
+def integrate_tsdf_views(
+    views: list[dict[str, np.ndarray]],
+    roi_min: np.ndarray,
+    roi_max: np.ndarray,
+    *,
+    voxel_size: float = 0.30,
+    trunc_voxels: float = 5.0,
+    depth_mode: str = "median",
+    agree_tau: float = 0.0,
+    alpha_min: float = 0.50,
+    weight_mode: str = "uniform",
+    near_plane: float = 0.25,
+    far_plane: float = 250.0,
+    max_grid_dim: int = 240,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Integrate multi-view 2DGS depth/alpha/normal maps into a truncated signed distance volume."""
+    vol_tsdf, vol_w, _, voxel = integrate_colored_tsdf_views(
+        views,
+        roi_min,
+        roi_max,
+        voxel_size=voxel_size,
+        trunc_voxels=trunc_voxels,
+        depth_mode=depth_mode,
+        agree_tau=agree_tau,
+        alpha_min=alpha_min,
+        weight_mode=weight_mode,
+        near_plane=near_plane,
+        far_plane=far_plane,
+        max_grid_dim=max_grid_dim,
+    )
     return vol_tsdf, vol_w, voxel
 
 
-def extract_mesh_from_tsdf_views(
+def extract_colored_mesh_from_tsdf_views(
     views: list[dict[str, np.ndarray]],
     roi_min: np.ndarray,
     roi_max: np.ndarray,
     *,
     preset: str = "cohesive_wide_v2",
+    fill_holes_max_diam_m: float = 0.0,
+    fill_holes_max_verts: int = 180,
     **overrides: Any,
-) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
-    """Run Colab-autoresearched 2DGS TSDF integration + Marching Cubes + topology cleanup."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, dict[str, Any]]:
+    """Run 2DGS Colored TSDF integration + Marching Cubes + optional interior hole-filling & cleanup."""
     t0 = time.perf_counter()
     if preset not in MESH_EXTRACT_PRESETS:
         raise ValueError(f"Unknown mesh preset '{preset}'. Choose from: {sorted(MESH_EXTRACT_PRESETS)}")
     cfg = {**MESH_EXTRACT_PRESETS[preset], **overrides}
 
-    vol_tsdf, vol_w, eff_voxel = integrate_tsdf_views(
+    vol_tsdf, vol_w, vol_rgb, eff_voxel = integrate_colored_tsdf_views(
         views,
         roi_min,
         roi_max,
@@ -506,6 +757,7 @@ def extract_mesh_from_tsdf_views(
     gap_min_nb = int(cfg.get("gap_close_min_nb", 9))
     gap_require_bridge = bool(cfg.get("gap_close_require_bridge", True))
     if gap_passes > 0:
+        obs_before = vol_w >= min_obs
         vol_tsdf, mask_obs = close_tsdf_small_gaps(
             vol_tsdf,
             vol_w,
@@ -514,6 +766,15 @@ def extract_mesh_from_tsdf_views(
             passes=gap_passes,
             require_bridge=gap_require_bridge,
         )
+        if vol_rgb is not None:
+            filled = mask_obs & (~obs_before)
+            if np.any(filled):
+                kern = np.ones((3, 3, 3), dtype=np.float32)
+                kern[1, 1, 1] = 0.0
+                nb_c = convolve(obs_before.astype(np.float32), kern, mode="constant", cval=0.0)
+                for ch in range(3):
+                    nb_s = convolve(np.where(obs_before, vol_rgb[..., ch], 0.0).astype(np.float32), kern, mode="constant", cval=0.0)
+                    vol_rgb[..., ch][filled] = nb_s[filled] / np.maximum(nb_c[filled], 1.0)
     else:
         mask_obs = vol_w >= min_obs
     vol_masked = np.where(mask_obs, vol_tsdf, 1.0)
@@ -527,12 +788,61 @@ def extract_mesh_from_tsdf_views(
     if len(verts) == 0 or len(faces) == 0:
         empty_v = np.zeros((0, 3), dtype=np.float32)
         empty_f = np.zeros((0, 3), dtype=np.int32)
-        return empty_v, empty_f, {"preset": preset, "n_verts": 0, "n_faces": 0, "n_comp": 0, "main_comp_pct": 0.0, "voxel_size": round(eff_voxel, 4), "elapsed_sec": round(time.perf_counter() - t0, 3)}
+        return empty_v, empty_f, None, {"preset": preset, "n_verts": 0, "n_faces": 0, "n_comp": 0, "main_comp_pct": 0.0, "voxel_size": round(eff_voxel, 4), "elapsed_sec": round(time.perf_counter() - t0, 3)}
+
+    vert_colors: np.ndarray | None = None
+    if vol_rgb is not None:
+        v_grid = (verts / max(eff_voxel, 1e-6)).T  # [3, V]
+        cols = [
+            map_coordinates(vol_rgb[..., ch], v_grid, order=1, mode="nearest")
+            for ch in range(3)
+        ]
+        vert_colors = np.clip(np.stack(cols, axis=-1), 0.0, 1.0).astype(np.float32)
 
     rmin = np.asarray(roi_min, dtype=np.float32)
     verts = verts.astype(np.float32) + rmin[None, :]
     faces = faces.astype(np.int32)
-    verts, faces, n_comp, main_frac = filter_small_components(verts, faces, min_rel_frac=float(cfg["min_comp_frac"]))
+
+    min_rel = float(cfg["min_comp_frac"])
+    if min_rel > 0.0:
+        n = len(verts)
+        i0, i1, i2 = faces[:, 0], faces[:, 1], faces[:, 2]
+        rows = np.concatenate([i0, i1, i1, i2, i2, i0])
+        cols_i = np.concatenate([i1, i0, i2, i1, i0, i2])
+        adj = csr_matrix((np.ones(len(rows), dtype=np.int8), (rows, cols_i)), shape=(n, n))
+        n_comp_all, labels = connected_components(adj, directed=False)
+        f_comp = labels[faces[:, 0]]
+        counts = np.bincount(f_comp, minlength=n_comp_all)
+        max_c = int(counts.max()) if len(counts) else 0
+        if n_comp_all > 1:
+            keep_c = counts >= max(32, int(max_c * min_rel))
+            if not np.any(keep_c):
+                keep_c[int(np.argmax(counts))] = True
+            faces = faces[keep_c[f_comp]]
+            used = np.unique(faces)
+            remap = np.full(n, -1, dtype=np.int32)
+            remap[used] = np.arange(len(used), dtype=np.int32)
+            verts = verts[used]
+            if vert_colors is not None:
+                vert_colors = vert_colors[used]
+            faces = remap[faces]
+            n_comp = int(keep_c.sum())
+            main_frac = float(max_c) / max(len(faces), 1)
+        else:
+            n_comp, main_frac = 1, 1.0
+    else:
+        _, _, n_comp, main_frac = filter_small_components(verts, faces, min_rel_frac=0.0)
+
+    hole_stats: dict[str, Any] = {"loops_found": 0, "holes_filled": 0, "faces_added": 0}
+    if fill_holes_max_diam_m > 0.0 and len(faces) > 0:
+        verts, faces, vert_colors, hole_stats = fill_small_mesh_holes(
+            verts,
+            faces,
+            vert_colors=vert_colors,
+            max_loop_verts=int(fill_holes_max_verts),
+            max_loop_diam_m=float(fill_holes_max_diam_m),
+        )
+
     if int(cfg["taubin_iters"]) > 0 and len(faces) > 0:
         verts = taubin_smooth_mesh(verts, faces, iters=int(cfg["taubin_iters"]))
 
@@ -542,11 +852,28 @@ def extract_mesh_from_tsdf_views(
         "n_faces": int(len(faces)),
         "n_comp": int(n_comp),
         "main_comp_pct": round(100.0 * main_frac, 2),
+        "has_vertex_colors": vert_colors is not None,
+        "hole_fill": hole_stats,
         "voxel_size": round(eff_voxel, 4),
         "grid_shape": list(vol_tsdf.shape),
         "elapsed_sec": round(time.perf_counter() - t0, 3),
         "cfg": {k: v for k, v in cfg.items() if k != "description"},
     }
+    return verts, faces, vert_colors, stats
+
+
+def extract_mesh_from_tsdf_views(
+    views: list[dict[str, np.ndarray]],
+    roi_min: np.ndarray,
+    roi_max: np.ndarray,
+    *,
+    preset: str = "cohesive_wide_v2",
+    **overrides: Any,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    """Run Colab-autoresearched 2DGS TSDF integration + Marching Cubes + topology cleanup."""
+    verts, faces, _, stats = extract_colored_mesh_from_tsdf_views(
+        views, roi_min, roi_max, preset=preset, **overrides
+    )
     return verts, faces, stats
 
 
@@ -554,15 +881,18 @@ def extract_mesh_from_depth_npz(
     depth_npz: Path | str,
     *,
     out_obj: Path | str | None = None,
+    out_ply: Path | str | None = None,
     preset: str = "cohesive_wide_v2",
+    fill_holes_max_diam_m: float = 0.0,
     **overrides: Any,
 ) -> dict[str, Any]:
-    """Load a multi-view depth bundle `.npz` and extract a clean `.obj` mesh."""
+    """Load a multi-view depth (and optional RGB) bundle `.npz` and extract a clean `.obj`/`.ply` mesh."""
     with np.load(depth_npz) as data:
         w2c = data["w2c"]
         K = data["K"]
         z_med = data["z_med"]
         alpha = data["alpha"]
+        rgb = data["rgb"] if "rgb" in data else None
         z_exp = data["z_exp"] if "z_exp" in data else None
         cos_view = data["cos_view"] if "cos_view" in data else None
         sky = data["sky"] if "sky" in data else None
@@ -576,12 +906,18 @@ def extract_mesh_from_depth_npz(
             "K": K[i],
             "z_med": z_med[i],
             "alpha": alpha[i],
+            "rgb": rgb[i] if rgb is not None else None,
             "z_exp": z_exp[i] if z_exp is not None else None,
             "cos_view": cos_view[i] if cos_view is not None else None,
             "sky": sky[i] if sky is not None else None,
         })
-    verts, faces, stats = extract_mesh_from_tsdf_views(views, roi_min, roi_max, preset=preset, **overrides)
+    verts, faces, vert_colors, stats = extract_colored_mesh_from_tsdf_views(
+        views, roi_min, roi_max, preset=preset, fill_holes_max_diam_m=fill_holes_max_diam_m, **overrides
+    )
     if out_obj is not None and len(faces) > 0:
-        save_mesh_obj(verts, faces, out_obj)
+        save_mesh_obj(verts, faces, out_obj, vert_colors=vert_colors)
         stats["out_obj"] = str(Path(out_obj).resolve())
+    if out_ply is not None and len(faces) > 0:
+        save_mesh_ply(verts, faces, out_ply, vert_colors=vert_colors)
+        stats["out_ply"] = str(Path(out_ply).resolve())
     return stats

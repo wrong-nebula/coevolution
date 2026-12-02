@@ -145,3 +145,17 @@ def resolve_output_root() -> Path:
     if p is not None:
         return p
     return REPO_ROOT / "public"
+
+
+def resolve_blender() -> str:
+    """Resolve headless Blender executable path (env -> PATH -> macOS app bundle)."""
+    env_b = os.environ.get("BLENDER_BIN", "").strip()
+    if env_b and Path(env_b).exists():
+        return env_b
+    which = shutil.which("blender")
+    if which:
+        return which
+    mac_app = Path("/Applications/Blender.app/Contents/MacOS/Blender")
+    if mac_app.exists():
+        return str(mac_app)
+    return "blender"

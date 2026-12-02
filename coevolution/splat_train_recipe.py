@@ -150,10 +150,12 @@ TRAIN_PRESETS: dict[str, Splat2DGSTrainRecipe] = {
     "metric_lidar_v5": Splat2DGSTrainRecipe(
         name="metric_lidar_v5",
         description=(
-            "Track #7-b 4-landmark verified default champion (U01/V8, +4.77 sweep / +1.61 raw / +0.54 clean "
-            "Pareto ON TOP OF metric_lidar_v4 across Guggenheim, NYPL, Flatiron Wedge & Haughwout at 5,500 "
-            "steps, passing all guardrails): adds pure 3-scale masked MS-SSIM (`use_ms_ssim=True`) directly "
-            "onto metric_lidar_v4 while keeping full annealed LiDAR depth (`0.35->0.05`), `lr_sched='exp'`, "
+            "Track #7-b + Track #8 8-landmark verified default champion (U01/V8, +4.77 sweep / +1.61 raw / "
+            "+0.54 clean Pareto ON TOP OF metric_lidar_v4 across Guggenheim, NYPL, Flatiron Wedge & Haughwout "
+            "at 5,500 steps, plus verified across 4 brand-new unseen NYC topologies: St. Patrick's Cathedral, "
+            "The Dakota, Met Museum & Federal Hall -> 0.919 m splat, 0.739 m v1 / 0.811 m v2 TSDF mesh, 81.1% "
+            "v2 main-component cohesion): adds pure 3-scale masked MS-SSIM (`use_ms_ssim=True`) directly onto "
+            "metric_lidar_v4 while keeping full annealed LiDAR depth (`0.35->0.05`), `lr_sched='exp'`, "
             "`sh0_lr=3.5e-3`, `ps_dedup_15`, and 3-stage gentle planar snap (40%/65%/82%). Delivers +0.105 dB "
             "raw / +0.062 dB clean PSNR (+0.233 dB Haughwout, +0.122 dB Flatiron), +1.16% raw / +1.14% clean "
             "coverage, -1.35 cm clean LiDAR p50 (-8.3 cm Guggenheim), -11.1 cm raw / -8.8 cm clean LiDAR p90, "
@@ -175,6 +177,46 @@ TRAIN_PRESETS: dict[str, Splat2DGSTrainRecipe] = {
         depth_start_frac=0.10,
         fine_zbuf=True,
         use_ms_ssim=True,
+        bila_freeze_frac=0.12,
+        bila_tv_w=0.025,
+        soft_op_decay=True,
+        cap_max=240_000,
+        w_grad=0.12,
+        midtrain_snap=True,
+        midtrain_snap_fracs=(0.40, 0.65, 0.82),
+        midtrain_snap_alpha=0.38,
+        midtrain_snap_max_m=0.16,
+        recommended_postprocess_preset="pareto_v2",
+    ),
+    "metric_lidar_v5_bila648": Splat2DGSTrainRecipe(
+        name="metric_lidar_v5_bila648",
+        description=(
+            "Track #8 perceptual/mesh-precision variant (T8_01/V9, +6.10 2-LM sweep / +1.32 raw / +0.86 clean "
+            "Pareto over metric_lidar_v5 across 4 unseen NYC topologies at 5,500 steps): swaps bilateral grid "
+            "from 8x6x6 to 6x4x8 high-luma (`bila_gx=6, bila_gy=4, bila_gl=8`). Delivers -0.0077 raw / -0.0054 "
+            "clean LPIPS, -2.68% clean WT, +0.83% cov, and tighter unseen TSDF mesh p50 (-1.7 cm v1: 0.722 m; "
+            "-2.8 cm v2: 0.783 m), but trades +4.2 cm clean splat LiDAR p50 and -4.3% TSDF main-component "
+            "cohesion (81.1% -> 76.8% v2, Federal Hall -18.2%) so metric_lidar_v5 remains default."
+        ),
+        max_sh_deg=0,
+        sh0_lr=3.5e-3,
+        lr_sched="exp",
+        dense_lidar_seed=True,
+        init_pca_normals=True,
+        zbuf_dedup_seed_m=0.15,
+        w_depth=0.35,
+        depth_w_early=0.35,
+        depth_w_late=0.05,
+        depth_anneal_start=0.50,
+        depth_beta=0.08,
+        depth_gate=4.5,
+        depth_both=True,
+        depth_start_frac=0.10,
+        fine_zbuf=True,
+        use_ms_ssim=True,
+        bila_gx=6,
+        bila_gy=4,
+        bila_gl=8,
         bila_freeze_frac=0.12,
         bila_tv_w=0.025,
         soft_op_decay=True,
@@ -451,6 +493,9 @@ AUTORESEARCH_GUARDRAILS: dict[str, str] = {
     "no_midtrain_reseed_injection": "Do not inject new surfels mid-training via alpha-gap LiDAR reseeding (Track #6 G01/G02/G05/G07 lost -0.22 to -0.54 dB PSNR and -3.3% to -5.5% cov even at cap_max=300k).",
     "keep_midtrain_snap_planarity_042": "Keep mid-training planar snap planarity_thr around 0.42 (tightening to 0.32 regressed 4-LM 5.5k-step blind LiDAR +2.6 cm and TSDF mesh +3.2 cm: 0.463 m -> 0.495 m).",
     "keep_depth_w_035_for_curved_mesh": "Keep depth_w_early=0.35 / depth_w_late=0.05 (metric_lidar_v5 default) when TSDF mesh cohesion on curved facades matters: Track #7 U04 (0.25->0.02) won +2.73 clean Pareto (+0.126 dB PSNR, -0.0047 LPIPS) but drifted +2.6 cm 4-LM blind LiDAR and dropped Guggenheim TSDF main comp (62.4% -> 30.0%); keeping 0.35->0.05 with pure 3-scale MS-SSIM (metric_lidar_v5 / U01) beat v4 at 5,500 steps on PSNR (+0.105/+0.062 dB), blind LiDAR (-1.35 cm p50, -11.1/-8.8 cm p90), coverage (+1.14%), and TSDF main-component cohesion (+9.0% v1, Guggenheim 30.2% -> 57.7%).",
+    "no_direct_lidar_pca_normals": "Do not add direct 80%-train-LiDAR PCA normal supervision on top of 2DGS self-consistent depth-normals (Track #8 T8_03 w=0.03 lost -1.35 Pareto / +3.0 cm LiDAR; T8_04 w=0.06 lost -1.08 Pareto / +4.4% WT; sparse LiDAR PCA normals are noisy across mullions/cornices).",
+    "no_late_lr_tail_75": "Do not delay all-param cosine LR tail to 0.75 on metric_lidar_v5 (Track #8 T8_02 lost -1.29 Pareto, +0.0061 LPIPS, +3.7% MB vs default exp schedule).",
+    "bila648_unseen_cohesion_tradeoff": "6x4x8 high-luma bilagrid (metric_lidar_v5_bila648) improves LPIPS (-0.0054), WT (-2.68%), and unseen TSDF mesh p50 (-1.7/-2.8 cm) across 4 unseen NYC landmarks, but trades +4.2 cm splat LiDAR p50 and -4.3% TSDF main-component cohesion (Federal Hall -18.2%) vs default 8x6x6 in metric_lidar_v5.",
 }
 
 
