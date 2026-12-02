@@ -736,9 +736,9 @@ def test_sparse_tsdf_cinema_cpp_and_4k_uv_baker(tmp_path):
     parser = build_parser()
     args = parser.parse_args([
         "cinema-mesh", "--ply", "a.ply", "--poses", "p.json", "--out-dir", "o",
-        "--voxel-size", "0.10", "--atlas-size", "4096",
+        "--voxel-size", "0.10", "--atlas-size", "4096", "--complete-planar-facades", "--wing-max-len-m", "38.0",
     ])
-    assert args.voxel_size == 0.10 and args.atlas_size == 4096
+    assert args.voxel_size == 0.10 and args.atlas_size == 4096 and args.complete_planar_facades is True and args.wing_max_len_m == 38.0
     args_aud = parser.parse_args(["stage2-audit", "--blend", "b.blend", "--allow-open-shell"])
     assert args_aud.allow_open_shell is True
 
@@ -784,5 +784,27 @@ def test_sparse_tsdf_cinema_cpp_and_4k_uv_baker(tmp_path):
     )
     assert Path(pbr["normal_png"]).is_file() and Path(pbr["roughness_png"]).is_file()
     assert 0.35 <= pbr["roughness_mean"] <= 0.90
+
+    # Verify grazing-safe 1D Laplacian depth filter preserves oblique planar ramp while blocking cliff jumps
+    oblique_z = 5.0 + 0.08 * (xx - W * 0.5)
+    views_ob = [{**views[0], "z_med": oblique_z.astype(np.float32)}] * 3
+    v_ob, f_ob, _ow_ob, _st_ob = extract_sparse_tsdf_mesh(
+        views_ob, np.array([-3.0, -3.0, 1.0], np.float32), np.array([3.0, 3.0, 9.0], np.float32),
+        voxel_size=0.12, depth_jump_thr=0.05,
+    )
+    assert len(f_ob) > 100
+
+    # Verify planar facade wing completion handles non-planar / small synthetic splats gracefully without crashing
+    from sparse_tsdf_cinema import synthesize_planar_facade_completion_views
+    tiny_sp = {
+        "means": np.zeros((200, 3), dtype=np.float32),
+        "quats": np.tile(np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32), (200, 1)),
+        "scales": np.zeros((200, 3), dtype=np.float32),
+        "opacities": np.full(200, 3.0, dtype=np.float32),
+        "sh0": np.zeros((200, 3), dtype=np.float32),
+    }
+    v_out, comp_st = synthesize_planar_facade_completion_views(tiny_sp, tiny_sp["means"], views)
+    assert len(v_out) == len(views) and comp_st["wings_completed"] == 0
+
 
 

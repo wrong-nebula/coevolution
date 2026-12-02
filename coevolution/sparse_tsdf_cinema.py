@@ -184,8 +184,16 @@ extern "C" void* sparse_tsdf_extract_cpp(
                 bool jump = false;
                 if (depth_jump_thr > 0.0f && x > 0 && x + 1 < W && y > 0 && y + 1 < H) {
                     const float thr = depth_jump_thr + 0.015f * z;
-                    if (std::fabs(zm[idx - 1] - z) > thr || std::fabs(zm[idx + 1] - z) > thr ||
-                        std::fabs(zm[idx - W] - z) > thr || std::fabs(zm[idx + W] - z) > thr) {
+                    const float d_xm = std::fabs(zm[idx - 1] - z);
+                    const float d_xp = std::fabs(zm[idx + 1] - z);
+                    const float d_ym = std::fabs(zm[idx - W] - z);
+                    const float d_yp = std::fabs(zm[idx + W] - z);
+                    // Second-difference (1D Laplacian) stays ~0 on oblique planar walls while catching true silhouettes!
+                    const float lap_x = std::fabs(zm[idx - 1] + zm[idx + 1] - 2.0f * z);
+                    const float lap_y = std::fabs(zm[idx - W] + zm[idx + W] - 2.0f * z);
+                    if ((lap_x > thr && std::max(d_xm, d_xp) > thr) ||
+                        (lap_y > thr && std::max(d_ym, d_yp) > thr) ||
+                        std::max({d_xm, d_xp, d_ym, d_yp}) > thr * 2.6f) {
                         jump = true;
                     }
                 }
@@ -1381,6 +1389,7 @@ from pathlib import Path
 import bpy, bmesh
 import numpy as np
 from mathutils import Vector
+from mathutils.bvhtree import BVHTree
 
 cfg = json.loads(Path(sys.argv[sys.argv.index("--") + 1]).read_text())
 t0 = time.perf_counter()
@@ -1416,7 +1425,7 @@ def shift_mesh(obj, off_vec):
 
 shift_mesh(hp, offset)
 
-# 2. Duplicate high-poly -> create clean watertight hero low-poly (target_tris, inward-only SOLIDIFY)
+# 2. Duplicate high-poly -> create 100% watertight manifold hero low-poly (target_tris, inward-only SOLIDIFY + OpenVDB + exterior BVH shrinkwrap!)
 lp_mesh = hp.data.copy()
 lp_mesh.name = "Hero_LowPoly_Mesh"
 lp = bpy.data.objects.new(cfg["asset_name"], lp_mesh)
@@ -1425,48 +1434,53 @@ bpy.context.view_layer.objects.active = lp
 lp.select_set(True)
 hp.select_set(False)
 
-target_pre = max(12000, int(cfg["target_tris"] * 0.48)) if cfg["solidify_m"] > 0 else int(cfg["target_tris"])
-cur_tris = len(lp.data.polygons)
-if cur_tris > target_pre:
-    dec = lp.modifiers.new("DecimateHero", type="DECIMATE")
-    dec.decimate_type = "COLLAPSE"
-    dec.ratio = max(0.08, min(1.0, float(target_pre) / float(cur_tris)))
-    bpy.ops.object.modifier_apply(modifier=dec.name)
-
-# Clean manifold pre-solidify (drop any T-junction / non-manifold faces from hole-fill/decimate so SOLIDIFY is 100% watertight!)
-bm0 = bmesh.new()
-bm0.from_mesh(lp.data)
-bmesh.ops.remove_doubles(bm0, verts=bm0.verts[:], dist=1e-3)
-bmesh.ops.dissolve_degenerate(bm0, edges=bm0.edges[:], dist=1e-3)
-for _ in range(3):
-    bad_f = set()
-    for e in bm0.edges:
-        if len(e.link_faces) > 2:
-            for ff in e.link_faces:
-                bad_f.add(ff)
-    if not bad_f:
-        break
-    bmesh.ops.delete(bm0, geom=list(bad_f), context="FACES")
-    loose_v = [v for v in bm0.verts if not v.link_faces]
-    if loose_v:
-        bmesh.ops.delete(bm0, geom=loose_v, context="VERTS")
-bmesh.ops.recalc_face_normals(bm0, faces=bm0.faces[:])
-bm0.to_mesh(lp.data)
-bm0.free()
-lp.data.update()
+remesh_vox_used = 0.0
+nm_edges_final = 0
+bnd_edges_final = 0
 
 if float(cfg["solidify_m"]) > 0.0:
+    # Pre-clean raw high-poly copy before SOLIDIFY
+    bm0 = bmesh.new()
+    bm0.from_mesh(lp.data)
+    bmesh.ops.remove_doubles(bm0, verts=bm0.verts[:], dist=1e-3)
+    bmesh.ops.dissolve_degenerate(bm0, edges=bm0.edges[:], dist=1e-3)
+    for _ in range(3):
+        bad_f = set()
+        for e in bm0.edges:
+            if len(e.link_faces) > 2:
+                for ff in e.link_faces:
+                    bad_f.add(ff)
+        if not bad_f:
+            break
+        bmesh.ops.delete(bm0, geom=list(bad_f), context="FACES")
+        loose_v = [v for v in bm0.verts if not v.link_faces]
+        if loose_v:
+            bmesh.ops.delete(bm0, geom=loose_v, context="VERTS")
+    # Preserve sparse_tsdf_extract_cpp's guaranteed outward Surface Nets winding!
+    # (bmesh.ops.recalc_face_normals on an OPEN shell can arbitrarily flip all faces inward,
+    #  causing SOLIDIFY(offset=-1.0) to extrude +solidify_m OUTWARD into the street!)
+    bm0.normal_update()
+    orig_normals = {f: f.normal.copy() for f in bm0.faces}
+    bmesh.ops.recalc_face_normals(bm0, faces=bm0.faces[:])
+    bm0.normal_update()
+    align_dot = sum(f.normal.dot(orig_normals[f]) * f.calc_area() for f in bm0.faces if f in orig_normals)
+    if align_dot < 0.0:
+        bmesh.ops.reverse_faces(bm0, faces=bm0.faces[:])
+    bm0.to_mesh(lp.data)
+    bm0.free()
+    lp.data.update()
+
     hp_min = Vector((min(v.co.x for v in hp.data.vertices), min(v.co.y for v in hp.data.vertices), min(v.co.z for v in hp.data.vertices)))
     hp_max = Vector((max(v.co.x for v in hp.data.vertices), max(v.co.y for v in hp.data.vertices), max(v.co.z for v in hp.data.vertices)))
-    vg_shell = lp.vertex_groups.new(name="Solidify_Shell")
-    vg_rim = lp.vertex_groups.new(name="Solidify_Rim")
+    max_span = max(1.0, hp_max.x - hp_min.x, hp_max.y - hp_min.y, hp_max.z - hp_min.z)
+
+    # Spike-free inward-only SOLIDIFY (zero exterior displacement)
     sol = lp.modifiers.new("SolidifyBack", type="SOLIDIFY")
-    sol.thickness = float(cfg["solidify_m"])
-    sol.offset = -1.0  # Inward-only! Zero exterior facade displacement!
+    sol.solidify_mode = "EXTRUDE"
+    sol.thickness = max(float(cfg["solidify_m"]), 0.35)
+    sol.offset = -1.0
     sol.use_rim = True
-    sol.use_even_offset = False  # Never divide by cos(acute_angle) -> zero 200m miter spikes!
-    sol.shell_vertex_group = vg_shell.name
-    sol.rim_vertex_group = vg_rim.name
+    sol.use_even_offset = False
     bpy.ops.object.modifier_apply(modifier=sol.name)
     pad = float(cfg["solidify_m"]) + 0.5
     for v in lp.data.vertices:
@@ -1475,23 +1489,129 @@ if float(cfg["solidify_m"]) > 0.0:
         v.co.z = max(hp_min.z - pad, min(hp_max.z + pad, v.co.z))
     lp.data.update()
 
-# Clean weld + triangulate + outward normals
-bm = bmesh.new()
-bm.from_mesh(lp.data)
-bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=1e-4)
-bmesh.ops.dissolve_degenerate(bm, edges=bm.edges[:], dist=1e-4)
-bmesh.ops.triangulate(bm, faces=bm.faces[:])
-bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
-bm.to_mesh(lp.data)
-bm.free()
-lp.data.update()
+    # Fine OpenVDB Voxel Remesh -> guaranteed 100% watertight 2-manifold topology (0 T-junctions, 0 boundary edges)
+    remesh_vox_used = max(0.09, min(float(cfg["solidify_m"]) * 0.26, max_span / 340.0))
+    rem = lp.modifiers.new("WatertightVDB", type="REMESH")
+    rem.mode = "VOXEL"
+    rem.voxel_size = remesh_vox_used
+    rem.adaptivity = 0.0
+    rem.use_smooth_shade = False
+    bpy.ops.object.modifier_apply(modifier=rem.name)
+
+    # Keep ONLY the largest connected watertight component
+    bm_cc = bmesh.new()
+    bm_cc.from_mesh(lp.data)
+    bm_cc.verts.ensure_lookup_table()
+    visited = set()
+    comps = []
+    for v in bm_cc.verts:
+        if v.index in visited:
+            continue
+        stack = [v]
+        comp = []
+        visited.add(v.index)
+        while stack:
+            cur = stack.pop()
+            comp.append(cur)
+            for e in cur.link_edges:
+                oth = e.other_vert(cur)
+                if oth.index not in visited:
+                    visited.add(oth.index)
+                    stack.append(oth)
+        comps.append(comp)
+    if len(comps) > 1:
+        comps.sort(key=len, reverse=True)
+        drop_verts = [v for c in comps[1:] for v in c]
+        bmesh.ops.delete(bm_cc, geom=drop_verts, context="VERTS")
+    bmesh.ops.recalc_face_normals(bm_cc, faces=bm_cc.faces[:])
+    bm_cc.normal_update()
+
+    # Exterior-only bounded BVHTree shrinkwrap snap back onto razor-sharp Hero_HighPoly (restores 12 cm corners!)
+    deps = bpy.context.evaluated_depsgraph_get()
+    hp_bvh = BVHTree.FromObject(hp, deps)
+    max_snap_dist = min(0.48, float(cfg["solidify_m"]) * 0.48)
+    max_move = remesh_vox_used * 1.05
+    for v in bm_cc.verts:
+        loc, nrm, _idx, dist = hp_bvh.find_nearest(v.co)
+        if loc is not None and dist <= max_snap_dist and v.normal.dot(nrm) > 0.35:
+            delta = (loc - v.co) * 0.85
+            dlen = delta.length
+            if dlen > max_move and dlen > 1e-6:
+                delta *= (max_move / dlen)
+            v.co += delta
+    bm_cc.to_mesh(lp.data)
+    bm_cc.free()
+    lp.data.update()
+
+    # Manifold-preserving collapse decimation to target_tris (with automatic 0-non-manifold verification!)
+    n_tris_now = sum(max(1, len(p.vertices) - 2) for p in lp.data.polygons)
+    target_t = int(cfg["target_tris"])
+    lp_backup = lp.data.copy()
+    if target_t > 0 and n_tris_now > int(target_t * 1.08):
+        dec = lp.modifiers.new("DecimateHero", type="DECIMATE")
+        dec.decimate_type = "COLLAPSE"
+        dec.ratio = max(0.08, min(1.0, float(target_t) / float(n_tris_now)))
+        dec.use_collapse_triangulate = True
+        bpy.ops.object.modifier_apply(modifier=dec.name)
+
+    def _finalize_and_check_manifold(obj_mesh):
+        bm_chk = bmesh.new()
+        bm_chk.from_mesh(obj_mesh)
+        bmesh.ops.triangulate(bm_chk, faces=bm_chk.faces[:])
+        bmesh.ops.recalc_face_normals(bm_chk, faces=bm_chk.faces[:])
+        vol = sum(f.verts[0].co.dot(f.verts[1].co.cross(f.verts[2].co)) for f in bm_chk.faces) / 6.0
+        if vol < 0.0:
+            bmesh.ops.reverse_faces(bm_chk, faces=bm_chk.faces[:])
+        nm = sum(1 for e in bm_chk.edges if len(e.link_faces) != 2)
+        bnd = sum(1 for e in bm_chk.edges if len(e.link_faces) == 1)
+        bm_chk.to_mesh(obj_mesh)
+        bm_chk.free()
+        obj_mesh.update()
+        return nm, bnd
+
+    nm_edges_final, bnd_edges_final = _finalize_and_check_manifold(lp.data)
+    if nm_edges_final > 0:
+        # Rare decimate pinch: revert to guaranteed-manifold OpenVDB mesh and apply gentler decimate
+        old_data = lp.data
+        lp.data = lp_backup
+        bpy.data.meshes.remove(old_data)
+        n_tris_b = sum(max(1, len(p.vertices) - 2) for p in lp.data.polygons)
+        if target_t > 0 and n_tris_b > int(target_t * 1.4):
+            dec2 = lp.modifiers.new("DecimateGentle", type="DECIMATE")
+            dec2.decimate_type = "COLLAPSE"
+            dec2.ratio = max(0.25, min(0.85, float(target_t * 1.35) / float(n_tris_b)))
+            dec2.use_collapse_triangulate = True
+            bpy.ops.object.modifier_apply(modifier=dec2.name)
+        nm_edges_final, bnd_edges_final = _finalize_and_check_manifold(lp.data)
+    else:
+        bpy.data.meshes.remove(lp_backup)
+else:
+    target_pre = int(cfg["target_tris"])
+    cur_tris = len(lp.data.polygons)
+    if cur_tris > target_pre:
+        dec = lp.modifiers.new("DecimateHero", type="DECIMATE")
+        dec.decimate_type = "COLLAPSE"
+        dec.ratio = max(0.08, min(1.0, float(target_pre) / float(cur_tris)))
+        bpy.ops.object.modifier_apply(modifier=dec.name)
+    bm = bmesh.new()
+    bm.from_mesh(lp.data)
+    bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=1e-4)
+    bmesh.ops.dissolve_degenerate(bm, edges=bm.edges[:], dist=1e-4)
+    bmesh.ops.triangulate(bm, faces=bm.faces[:])
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+    nm_edges_final = sum(1 for e in bm.edges if len(e.link_faces) != 2)
+    bnd_edges_final = sum(1 for e in bm.edges if len(e.link_faces) == 1)
+    bm.to_mesh(lp.data)
+    bm.free()
+    lp.data.update()
+
 bpy.ops.object.shade_smooth()
 
 # High-efficiency UV unwrap: smart_project (zero-margin during project -> pack via xatlas / clean shelf)
 # Using smart_project with angle_limit=66 deg & margin=0.0005 keeps ~55-68% UV coverage (never 0.4%!)
 bpy.ops.object.mode_set(mode="EDIT")
 bpy.ops.mesh.select_all(action="SELECT")
-bpy.ops.uv.smart_project(angle_limit=math.radians(82.0), island_margin=0.0005, area_weight=0.0, correct_aspect=True)
+bpy.ops.uv.smart_project(angle_limit=math.radians(66.0), island_margin=0.001, area_weight=0.0, correct_aspect=True)
 bpy.ops.object.mode_set(mode="OBJECT")
 
 # Normalize UV bounds strictly into [0.004, 0.996] (no headless pack_islands collapse!)
@@ -1585,6 +1705,9 @@ print(json.dumps({
     "hp_faces": len(verts_world),
     "lp_verts": int(len(lp.data.vertices)),
     "lp_faces": int(n_polys),
+    "remesh_voxel_m": round(float(remesh_vox_used), 4),
+    "non_manifold_edges": int(nm_edges_final),
+    "boundary_edges": int(bnd_edges_final),
     "world_offset": [round(float(offset.x), 4), round(float(offset.y), 4), round(float(offset.z), 4)],
     "dims_m": [round(float(lp.dimensions.x), 2), round(float(lp.dimensions.y), 2), round(float(lp.dimensions.z), 2)],
     "prep_and_bake_sec": round(time.perf_counter() - t0, 2),
@@ -1597,6 +1720,7 @@ from pathlib import Path
 import bpy, bmesh
 import numpy as np
 from mathutils import Vector
+from mathutils.bvhtree import BVHTree
 
 cfg = json.loads(Path(sys.argv[sys.argv.index("--") + 1]).read_text())
 t0 = time.perf_counter()
@@ -1857,17 +1981,17 @@ def aim_and_render(loc, target, w, h, lens_mm, out_path):
 
 # Adaptive studio camera framing: wide classical palace vs tall architectural tower (e.g. Flatiron Wedge)
 is_tower = dims.z > max(dims.x, dims.y) * 1.15
-dist_hero = span * (1.58 if is_tower else 1.38)
-hero_eye = (-dist_hero * 0.46, -dist_hero * 0.88, dims.z * 0.36) if is_tower else (dist_hero * 0.32, -dist_hero * 0.94, dims.z * 0.52 + 3.0)
-hero_tgt = (0.0, 0.0, dims.z * 0.47) if is_tower else (0.0, 0.0, dims.z * 0.46)
-hero_lens = 35.0 if is_tower else 42.0
+dist_hero = span * (1.92 if is_tower else 1.38)
+hero_eye = (-dist_hero * 0.44, -dist_hero * 0.88, dims.z * 0.44) if is_tower else (dist_hero * 0.32, -dist_hero * 0.94, dims.z * 0.52 + 3.0)
+hero_tgt = (0.0, 0.0, dims.z * 0.48) if is_tower else (0.0, 0.0, dims.z * 0.46)
+hero_lens = 38.0 if is_tower else 42.0
 
 # 1. Hero 3/4 Beauty Render
 aim_and_render(hero_eye, hero_tgt, 1920, 1200, hero_lens, cfg["render_hero_jpg"])
 
 # 2. Architectural Close-Up Detail Crop (NYPL Corinthian portico / Flatiron iconic acute terracotta cornice prow!)
-cu_eye = (-dist_hero * 0.28, -dist_hero * 0.52, dims.z * 0.72) if is_tower else (-dist_hero * 0.08, -dist_hero * 0.56, dims.z * 0.52)
-cu_tgt = (0.0, 0.0, dims.z * 0.75) if is_tower else (0.0, 0.0, dims.z * 0.50)
+cu_eye = (-dist_hero * 0.25, -dist_hero * 0.48, dims.z * 0.72) if is_tower else (-dist_hero * 0.08, -dist_hero * 0.56, dims.z * 0.52)
+cu_tgt = (0.0, 0.0, dims.z * 0.76) if is_tower else (0.0, 0.0, dims.z * 0.50)
 aim_and_render(cu_eye, cu_tgt, 1600, 1100, 52.0, cfg["render_closeup_jpg"])
 
 # 3. Pure Matte Clay + 4K Normal/AO Geometry Proof (no albedo texture — geometry stands naked!)
@@ -1905,6 +2029,401 @@ print(json.dumps({"render_and_export_sec": round(time.perf_counter() - t0, 2)}))
 '''
 
 
+def synthesize_planar_facade_completion_views(
+    splat: dict[str, np.ndarray],
+    ref_pts: np.ndarray,
+    views: list[dict[str, Any]],
+    *,
+    max_wings: int = 2,
+    wing_max_len_m: float = 40.0,
+    occ_cov_threshold: float = 0.84,
+    cam_dist: float = 145.0,
+    view_repeats: int = 3,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Detect occluded planar architectural wings and synthesize floor-aligned periodic bay completion views ($0).
+
+    Strictly preserves all well-observed real 2DGS front bays & prow geometry while replacing
+    oblique grazing-ray streaks and street-tree occlusion holes on rear planar wings with
+    seamless, overlap-feathered periodic bays sampled at the EXACT same metric floor elevation
+    from the monument's own pristine front bays.
+    """
+    ops = 1.0 / (1.0 + np.exp(-np.clip(splat["opacities"], -20.0, 20.0)))
+    pts = splat["means"][ops >= 0.50].astype(np.float64)
+    if len(pts) < 1000:
+        return views, {"wings_completed": 0, "reason": "insufficient_splat_points"}
+
+    z_p1, z_p20, z_p85, z_p99 = [float(v) for v in np.percentile(pts[:, 2], [1.5, 20.0, 85.0, 99.0])]
+    mid = pts[(pts[:, 2] >= z_p20) & (pts[:, 2] <= z_p85)]
+    if len(mid) < 600:
+        return views, {"wings_completed": 0, "reason": "insufficient_mid_points"}
+
+    b_ctr = mid[:, :2].mean(axis=0)
+    rem = mid[:, :2].copy()
+    rng = np.random.default_rng(42)
+    detected_wings: list[tuple[np.ndarray, np.ndarray, np.ndarray, float]] = []
+
+    for _ in range(int(max_wings)):
+        if len(rem) < 500:
+            break
+        best_in = None
+        best_cnt = 0
+        n_rem = len(rem)
+        for _ in range(1500):
+            i, j = rng.integers(0, n_rem, size=2)
+            if i == j:
+                continue
+            d = rem[j] - rem[i]
+            L = float(np.linalg.norm(d))
+            if L < 5.0:
+                continue
+            n = np.array([-d[1], d[0]], dtype=np.float64) / L
+            c = float(np.dot(n, rem[i]))
+            in_m = np.abs(rem @ n - c) < 0.85
+            cnt = int(in_m.sum())
+            if cnt > best_cnt:
+                best_cnt = cnt
+                best_in = in_m
+        if best_in is None or best_cnt < max(400, int(0.22 * len(mid))):
+            break
+        in_pts = rem[best_in]
+        mu = in_pts.mean(axis=0)
+        _, _, vt = np.linalg.svd(in_pts - mu, full_matrices=False)
+        t_vec = vt[0].astype(np.float64)
+        n_vec = np.array([-t_vec[1], t_vec[0]], dtype=np.float64)
+        if float(np.dot(n_vec, mu - b_ctr)) < 0.0:
+            n_vec = -n_vec
+        u_proj = (in_pts - mu) @ t_vec
+        u_lo, u_hi = float(np.percentile(u_proj, 1.5)), float(np.percentile(u_proj, 98.5))
+        if (u_hi - u_lo) < 16.0:
+            rem = rem[~best_in]
+            continue
+        # Orient t_vec so u=0 is the denser, well-observed prow/front end
+        if np.sum(u_proj < 0.5 * (u_lo + u_hi)) < np.sum(u_proj >= 0.5 * (u_lo + u_hi)):
+            t_vec = -t_vec
+            u_proj = (in_pts - mu) @ t_vec
+            u_lo, u_hi = float(np.percentile(u_proj, 1.5)), float(np.percentile(u_proj, 98.5))
+        origin_xy = mu + u_lo * t_vec
+        detected_wings.append((origin_xy, t_vec, n_vec, float(u_hi - u_lo)))
+        rem = rem[~best_in]
+
+    if not detected_wings:
+        return views, {"wings_completed": 0, "reason": "no_dominant_planar_wings"}
+
+    # Clone view alphas so we can cleanly suppress oblique grazing streaks in completed rear zones
+    out_views: list[dict[str, Any]] = []
+    for vc in views:
+        vc_copy = dict(vc)
+        vc_copy["alpha"] = np.asarray(vc["alpha"], dtype=np.float32).copy()
+        out_views.append(vc_copy)
+    n_orig_views = len(out_views)
+
+    wing_reports: list[dict[str, Any]] = []
+    span_z = max(5.0, z_p99 - z_p1)
+
+    for wi, (orig_xy, t_vec, n_vec, span_u) in enumerate(detected_wings):
+        W, H = 1080, 1620
+        ctr_3d = np.array([
+            orig_xy[0] + 0.5 * span_u * t_vec[0],
+            orig_xy[1] + 0.5 * span_u * t_vec[1],
+            0.5 * (z_p1 + z_p99),
+        ], dtype=np.float64)
+        eye = ctr_3d + np.array([n_vec[0] * cam_dist, n_vec[1] * cam_dist, 0.0], dtype=np.float64)
+        fwd = np.array([-n_vec[0], -n_vec[1], 0.0], dtype=np.float64)
+        down = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+        right = np.cross(down, fwd)
+        right /= max(float(np.linalg.norm(right)), 1e-8)
+        R_w2c = np.vstack([right, down, fwd])
+        t_w2c = -R_w2c @ eye
+        w2c = np.eye(4, dtype=np.float32)
+        w2c[:3, :3] = R_w2c.astype(np.float32)
+        w2c[:3, 3] = t_w2c.astype(np.float32)
+
+        px_per_m = min((W - 36) / max(span_u, 1.0), (H - 36) / max(span_z, 1.0))
+        f_px = float(px_per_m * cam_dist)
+        K = np.array([[f_px, 0.0, W * 0.5], [0.0, f_px, H * 0.5], [0.0, 0.0, 1.0]], dtype=np.float32)
+        rgb, zmed, zexp, alp, cosv = render_2dgs_rgb_depth_cpu(
+            splat, w2c, K, W, H, near_plane=10.0, far_plane=float(cam_dist + 110.0)
+        )
+        on_wall = (alp >= 0.72) & (np.abs(zmed - cam_dist) < 2.8)
+        col_cov = on_wall.mean(axis=0)
+        valid_cols = np.where(col_cov > 0.10)[0]
+        if len(valid_cols) < 20:
+            continue
+        c_min, c_max = int(valid_cols[0]), int(valid_cols[-1])
+
+        win = max(3, int(round(1.5 * px_per_m)))
+        sm_cov = np.convolve(col_cov, np.ones(win) / float(win), mode="same")
+        clean_cols = np.where(sm_cov >= 0.74)[0]
+        if len(clean_cols) < int(round(7.0 * px_per_m)):
+            continue
+        row_cov_clean = on_wall[:, clean_cols].mean(axis=1)
+        good_rows = np.where(row_cov_clean >= 0.60)[0]
+        if len(good_rows) < 20:
+            continue
+        r0, r1 = int(good_rows[0]), int(good_rows[-1])
+        env_cov = float(on_wall[r0 : r1 + 1, c_min : c_max + 1].mean())
+        if env_cov >= float(occ_cov_threshold):
+            wing_reports.append({"wing": wi, "completed": False, "env_cov": round(env_cov, 3), "reason": "already_solid"})
+            continue
+
+        prow_is_right = bool(
+            sm_cov[(c_min + c_max) // 2 : c_max + 1].mean() > sm_cov[c_min : (c_min + c_max) // 2].mean()
+        )
+        skip_px = int(round(2.2 * px_per_m))
+        if prow_is_right:
+            ref_hi = int(clean_cols[-1]) - skip_px
+            ref_lo = max(int(clean_cols[0]), ref_hi - int(round(12.5 * px_per_m)))
+        else:
+            ref_lo = int(clean_cols[0]) + skip_px
+            ref_hi = min(int(clean_cols[-1]), ref_lo + int(round(12.5 * px_per_m)))
+        if (ref_hi - ref_lo) < int(round(5.0 * px_per_m)):
+            continue
+
+        # Measure exact bay pitch inside the pristine reference strip (combined luminance + depth relief)
+        luma = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
+        rm0 = r0 + int(0.16 * (r1 - r0))
+        rm1 = r0 + int(0.84 * (r1 - r0))
+        ref_l = luma[rm0:rm1, ref_lo : ref_hi + 1]
+        ref_l = ref_l - ref_l.mean(axis=1, keepdims=True)
+        ref_d = zmed[rm0:rm1, ref_lo : ref_hi + 1]
+        ref_d = ref_d - np.median(ref_d, axis=1, keepdims=True)
+        ref_m = on_wall[rm0:rm1, ref_lo : ref_hi + 1]
+
+        min_lag = max(6, int(round(2.0 * px_per_m)))
+        max_lag = min((ref_hi - ref_lo) // 2, int(round(5.8 * px_per_m)))
+        best_lag, best_score = min_lag, -2.0
+        for lag in range(min_lag, max_lag + 1):
+            m = ref_m[:, :-lag] & ref_m[:, lag:]
+            if int(m.sum()) < 400:
+                continue
+            al, bl = ref_l[:, :-lag][m], ref_l[:, lag:][m]
+            ad, bd = ref_d[:, :-lag][m], ref_d[:, lag:][m]
+            cl = float((al * bl).sum() / (np.linalg.norm(al) * np.linalg.norm(bl) + 1e-8))
+            cd = float((ad * bd).sum() / (np.linalg.norm(ad) * np.linalg.norm(bd) + 1e-8))
+            sc = 0.72 * cl + 0.28 * cd
+            if sc > best_score:
+                best_score = sc
+                best_lag = lag
+
+        # Pick 2-bay (or 3-bay) tile aligned to a solid stone pier column so wrap seams never cut windows!
+        ov = max(4, int(round(0.45 * px_per_m)))
+        n_bays = 3 if (3 * best_lag + 2 * ov <= (ref_hi - ref_lo - 4)) else (2 if (2 * best_lag + 2 * ov <= (ref_hi - ref_lo - 4)) else 1)
+        tile_w = n_bays * best_lag
+        # Choose pier column inside one period maximizing vertical stone brightness
+        if prow_is_right:
+            base_hi = ref_hi - ov
+            base_lo = base_hi - tile_w
+        else:
+            base_lo = ref_lo + ov
+            base_hi = base_lo + tile_w
+        pier_search = min(best_lag, max(1, (ref_hi - ov) - (ref_lo + ov) - tile_w))
+        best_shift = 0
+        best_pier_val = -1e9
+        for sh in range(pier_search):
+            col_c = (base_lo - sh) if prow_is_right else (base_lo + sh)
+            if col_c - ov < ref_lo or col_c + tile_w + ov > ref_hi:
+                continue
+            pv = float(luma[rm0:rm1, col_c].mean())
+            if pv > best_pier_val:
+                best_pier_val = pv
+                best_shift = sh
+        src_lo = (base_lo - best_shift) if prow_is_right else (base_lo + best_shift)
+        src_hi = src_lo + tile_w
+
+        # Extract tile + overlap apron and heal pinholes via 1-bay shift -> vertical interpolation (zero streaks!)
+        ext_lo = max(0, src_lo - ov)
+        ext_hi = min(W, src_hi + ov)
+        ext_rgb = rgb[r0 : r1 + 1, ext_lo:ext_hi].copy()
+        ext_z = zmed[r0 : r1 + 1, ext_lo:ext_hi].copy()
+        ext_m = on_wall[r0 : r1 + 1, ext_lo:ext_hi].copy()
+        ext_w = ext_hi - ext_lo
+        # First pass: exact 1-bay horizontal shift
+        for ri in range(ext_m.shape[0]):
+            if not np.all(ext_m[ri]):
+                for ci in np.where(~ext_m[ri])[0]:
+                    for step in (best_lag, -best_lag, 2 * best_lag, -2 * best_lag):
+                        alt = ci + step
+                        if 0 <= alt < ext_w and ext_m[ri, alt]:
+                            ext_rgb[ri, ci] = ext_rgb[ri, alt]
+                            ext_z[ri, ci] = ext_z[ri, alt]
+                            ext_m[ri, ci] = True
+                            break
+        # Second pass: vertical interpolation along each column (prevents flat horizontal stripes!)
+        h_tile = ext_m.shape[0]
+        rows_idx = np.arange(h_tile, dtype=np.float32)
+        for ci in range(ext_w):
+            if not np.all(ext_m[:, ci]):
+                good_r = np.where(ext_m[:, ci])[0]
+                if len(good_r) >= 2:
+                    bad_r = np.where(~ext_m[:, ci])[0]
+                    for ch in range(3):
+                        ext_rgb[bad_r, ci, ch] = np.interp(bad_r, good_r, ext_rgb[good_r, ci, ch])
+                    ext_z[bad_r, ci] = np.interp(bad_r, good_r, ext_z[good_r, ci])
+                    ext_m[bad_r, ci] = True
+                elif len(good_r) == 1:
+                    ext_rgb[:, ci] = ext_rgb[good_r[0], ci]
+                    ext_z[:, ci] = ext_z[good_r[0], ci]
+                    ext_m[:, ci] = True
+
+        # Build overlap cosine-feathered periodic tile [h_tile, tile_w]
+        off_l = src_lo - ext_lo
+        tile_rgb = ext_rgb[:, off_l : off_l + tile_w].copy()
+        tile_z = ext_z[:, off_l : off_l + tile_w].copy()
+        eff_ov = min(ov, off_l, ext_w - (off_l + tile_w), tile_w // 4)
+        if eff_ov >= 2:
+            # Blend left edge of tile with right apron (which continues smoothly after tile_w!)
+            t_ramp = np.linspace(0.0, 1.0, eff_ov, dtype=np.float32)
+            w_cos = 0.5 * (1.0 - np.cos(np.pi * t_ramp))  # 0 at wrap seam -> 1 inside tile
+            right_apron_rgb = ext_rgb[:, off_l + tile_w : off_l + tile_w + eff_ov]
+            right_apron_z = ext_z[:, off_l + tile_w : off_l + tile_w + eff_ov]
+            tile_rgb[:, :eff_ov] = w_cos[None, :, None] * tile_rgb[:, :eff_ov] + (1.0 - w_cos[None, :, None]) * right_apron_rgb
+            tile_z[:, :eff_ov] = w_cos[None, :] * tile_z[:, :eff_ov] + (1.0 - w_cos[None, :]) * right_apron_z
+
+        # Determine clean architectural wing envelope [c_start, c_end] aligned to integer bay pier
+        max_len_px = int(round(float(wing_max_len_m) * px_per_m))
+        if prow_is_right:
+            prow_edge_c = int(clean_cols[-1])
+            c_end_raw = max(c_min, prow_edge_c - max_len_px)
+            # Snap c_end_raw cleanly to an integer multiple of best_lag from src_lo
+            n_back = max(1, int(round((src_lo - c_end_raw) / float(best_lag))))
+            c_left = max(0, src_lo - n_back * best_lag)
+            c_right = prow_edge_c
+            trans_end = src_lo
+            trans_start = max(c_left, src_lo - int(round(3.0 * px_per_m)))
+        else:
+            prow_edge_c = int(clean_cols[0])
+            c_end_raw = min(c_max, prow_edge_c + max_len_px)
+            n_fwd = max(1, int(round((c_end_raw - src_hi) / float(best_lag))))
+            c_left = prow_edge_c
+            c_right = min(W - 1, src_hi + n_fwd * best_lag)
+            trans_start = src_hi
+            trans_end = min(c_right, src_hi + int(round(3.0 * px_per_m)))
+
+        # Fit exact 2D linear plane z_plane(r, c) to all valid on_wall depth pixels so tiled relief never jumps!
+        ow_rs, ow_cs = np.where(on_wall[r0 : r1 + 1, c_left : c_right + 1])
+        ow_zs = zmed[r0 + ow_rs, c_left + ow_cs].astype(np.float64)
+        if len(ow_zs) >= 50:
+            A_pl = np.column_stack([np.ones(len(ow_zs)), ow_rs.astype(np.float64), ow_cs.astype(np.float64)])
+            coef_pl, _, _, _ = np.linalg.lstsq(A_pl, ow_zs, rcond=None)
+        else:
+            coef_pl = np.array([float(cam_dist), 0.0, 0.0], dtype=np.float64)
+        rr_grid = np.arange(r1 - r0 + 1, dtype=np.float64)
+        # Convert tile_z into pure plane-detrended 3D architectural relief (windows/cornices only, zero tilt bias!)
+        src_cs_rel = (np.arange(tile_w, dtype=np.float64) + float(src_lo - c_left))
+        src_plane = coef_pl[0] + coef_pl[1] * rr_grid[:, None] + coef_pl[2] * src_cs_rel[None, :]
+        tile_relief = np.clip(tile_z.astype(np.float64) - src_plane, -1.2, 1.2).astype(np.float32)
+
+        # Smooth on_wall confidence mask (11x11 box blur) so transition across occlusion edges is 100% C1-seamless!
+        ow_sub = on_wall[r0 : r1 + 1, :].astype(np.float32)
+        k_sm = 11
+        ker = np.ones(k_sm, dtype=np.float32) / float(k_sm)
+        ow_sm = np.apply_along_axis(lambda a: np.convolve(a, ker, mode="same"), 1, ow_sub)
+        ow_sm = np.apply_along_axis(lambda a: np.convolve(a, ker, mode="same"), 0, ow_sm)
+        ow_sm = np.clip(ow_sm, 0.0, 1.0) * ow_sub  # strictly 0 outside real pixels, smooth ramp near edges
+
+        rgb_comp = np.zeros_like(rgb, dtype=np.float32)
+        z_comp = np.zeros_like(zmed, dtype=np.float32)
+        alp_comp = np.zeros((H, W), dtype=np.float32)
+        for c in range(c_left, c_right + 1):
+            ti = (c - src_lo) % tile_w
+            if prow_is_right:
+                t_b = float(np.clip((c - trans_start) / max(1.0, float(trans_end - trans_start)), 0.0, 1.0))
+            else:
+                t_b = float(np.clip((trans_end - c) / max(1.0, float(trans_end - trans_start)), 0.0, 1.0))
+            w_real = (3.0 * t_b * t_b - 2.0 * t_b * t_b * t_b) * ow_sm[:, c]
+            col_plane = (coef_pl[0] + coef_pl[1] * rr_grid + coef_pl[2] * float(c - c_left)).astype(np.float32)
+            tile_z_aligned = col_plane + tile_relief[:, ti]
+            rgb_comp[r0 : r1 + 1, c] = w_real[:, None] * rgb[r0 : r1 + 1, c] + (1.0 - w_real[:, None]) * tile_rgb[:, ti]
+            z_comp[r0 : r1 + 1, c] = w_real * zmed[r0 : r1 + 1, c] + (1.0 - w_real) * tile_z_aligned
+            alp_comp[r0 : r1 + 1, c] = 1.0
+
+        # Compute world-space u_clean_end and u_cut_end along t_vec for suppressing grazing rear streaks in original views!
+        # Map pixel columns (trans_end, rear_edge) -> world XY along wing plane
+        def _col_to_u(col_px: int) -> float:
+            x_c = (float(col_px) - W * 0.5) / f_px * cam_dist
+            p_w = eye + right * x_c + fwd * cam_dist
+            return float(np.dot(p_w[:2] - orig_xy, t_vec))
+
+        u_trans = _col_to_u(trans_end if prow_is_right else trans_start)
+        u_rear = _col_to_u(c_left if prow_is_right else c_right)
+        u_clean_lo = min(u_trans, u_rear)
+        u_clean_hi = max(u_trans, u_rear)
+        # Compute clean horizontal architectural base (z_base) & cornice (z_top) planes from the pristine front wing
+        y_top_c = (float(r0) - H * 0.5) / f_px * cam_dist
+        y_bot_c = (float(r1) - H * 0.5) / f_px * cam_dist
+        z_top_wall = float((eye + down * y_top_c)[2])
+        z_bot_wall = float((eye + down * y_bot_c)[2])
+        # Suppress rear-wing grazing/pebble debris, ragged rear tails, roof cloud warts & floating sidewalk blobs!
+        suppressed_px = 0
+        for vi in range(n_orig_views):
+            vc = out_views[vi]
+            zm_v = vc["z_med"]
+            al_v = vc["alpha"]
+            valid_v = (al_v > 0.1) & (zm_v > 0.5) & (zm_v < 260.0)
+            if not np.any(valid_v):
+                continue
+            ys, xs = np.where(valid_v)
+            Kv = vc["K"]
+            w2c_v = vc["w2c"]
+            R_v = w2c_v[:3, :3]
+            t_v = w2c_v[:3, 3]
+            c_pos = -(R_v.T @ t_v)
+            dx_c = (xs.astype(np.float32) - Kv[0, 2]) / max(float(Kv[0, 0]), 1e-5)
+            dy_c = (ys.astype(np.float32) - Kv[1, 2]) / max(float(Kv[1, 1]), 1e-5)
+            z_s = zm_v[ys, xs]
+            pts_cam = np.stack([dx_c * z_s, dy_c * z_s, z_s], axis=-1)
+            pts_w = (pts_cam @ R_v) + c_pos[None, :]
+            rel_xy = pts_w[:, :2] - orig_xy[None, :]
+            u_w = rel_xy @ t_vec.astype(np.float32)
+            d_w = rel_xy @ n_vec.astype(np.float32)
+            z_w = pts_w[:, 2]
+            # 1) Planar wing zone behind the curved front prow (u >= 2.5 m): let the seamless frontal completed wing view
+            #    (which smoothly blends real observed front-bay depth into periodic rear bays) own the planar wall without
+            #    any diagonal step from oblique street-camera occlusion boundaries!
+            in_rear_zone = (u_w >= 2.5) & (u_w <= u_clean_hi + 0.5) & (np.abs(d_w) < 5.5)
+            # 2) Any ragged scan tails sticking behind the clean architectural rear vertical pier cut
+            past_rear_cut = (u_w > u_clean_hi + 0.35) & (np.abs(d_w) < 12.0)
+            # 3) Floating sidewalk/pedestrian blobs below the clean rusticated base OR roof sky warts above cornice
+            below_base = (z_w < z_bot_wall - 0.15)
+            above_cornice = (z_w > z_top_wall + 0.85)
+            kill_m = in_rear_zone | past_rear_cut | below_base | above_cornice
+            if np.any(kill_m):
+                al_v[ys[kill_m], xs[kill_m]] = 0.0
+                suppressed_px += int(kill_m.sum())
+
+        # Append synthetic frontal completed wing views (view_repeats ensures weight >= min_obs in TSDF!)
+        syn_view = {
+            "w2c": w2c,
+            "K": K,
+            "rgb": rgb_comp,
+            "z_med": z_comp,
+            "z_exp": z_comp,
+            "alpha": alp_comp,
+            "cos_view": np.ones((H, W), dtype=np.float32),
+            "sky": np.zeros((H, W), dtype=np.float32),
+        }
+        for _ in range(max(2, int(view_repeats))):
+            out_views.append(syn_view)
+
+        wing_reports.append({
+            "wing": wi,
+            "completed": True,
+            "env_cov_before": round(env_cov, 3),
+            "bay_pitch_m": round(float(best_lag / px_per_m), 2),
+            "pitch_corr": round(float(best_score), 3),
+            "tile_bays": int(n_bays),
+            "wing_len_m": round(float((c_right - c_left) / px_per_m), 2),
+            "suppressed_grazing_px": int(suppressed_px),
+            "views_added": int(max(2, int(view_repeats))),
+        })
+
+    return out_views, {
+        "wings_detected": len(detected_wings),
+        "wings_completed": sum(1 for r in wing_reports if r.get("completed")),
+        "wings": wing_reports,
+    }
+
+
 def run_sparse_tsdf_cinema(
     ply_path: Path | str,
     poses_path: Path | str,
@@ -1922,6 +2441,8 @@ def run_sparse_tsdf_cinema(
     atlas_size: int = 4096,
     render_samples: int = 48,
     skip_clean: bool = False,
+    complete_planar_facades: bool = False,
+    wing_max_len_m: float = 40.0,
 ) -> dict[str, Any]:
     """End-to-end $0 Cinema-Grade 2DGS -> 10-12 cm Sparse TSDF -> 4K PBR GLB & Cycles Showcase."""
     import xatlas
@@ -1996,6 +2517,14 @@ def run_sparse_tsdf_cinema(
                 views.append({"w2c": w2c_v, "K": K_v, "rgb": rgb, "z_med": zmed, "z_exp": zexp, "alpha": alp, "cos_view": cosv, "sky": None})
     render_sec = round(time.perf_counter() - t_r0, 2)
 
+    # Optional Step 2b: Floor-Aligned Periodic Planar Facade Bay Completion (for street-occluded side wings)
+    facade_comp_stats: dict[str, Any] = {"enabled": bool(complete_planar_facades), "wings_completed": 0}
+    if complete_planar_facades:
+        views, facade_comp_stats = synthesize_planar_facade_completion_views(
+            splat, ref_pts, views, wing_max_len_m=float(wing_max_len_m)
+        )
+        facade_comp_stats["enabled"] = True
+
     # Step 3: C++17 10-12 cm Sparse Block-Hashed TSDF + Bilateral Face-Normal Denoising
     verts_hp, faces_hp, obs_w, tsdf_stats = extract_sparse_tsdf_mesh(
         views, roi_min, roi_max, voxel_size=float(voxel_size)
@@ -2054,10 +2583,11 @@ def run_sparse_tsdf_cinema(
 
         # Step 5: Direct C++17 4K Multi-View Soft-Max Photometric UV Albedo Projection onto contiguous facade islands!
         albedo_png = out_p / f"{asset_name}_albedo_4k.png"
+        albedo_depth_tol = max(1.85, float(voxel_size) * 8.0) if complete_planar_facades else max(0.45, float(voxel_size) * 4.0)
         albedo_stats = bake_4k_multiview_albedo(
             v_uv_world, indices, uvs, views, albedo_png,
             atlas_size=int(atlas_size),
-            depth_tol_m=max(0.40, float(voxel_size) * 4.0),
+            depth_tol_m=albedo_depth_tol,
             alpha_min=0.50,
             softmax_beta=7.5,
             margin_px=20,
@@ -2121,6 +2651,7 @@ def run_sparse_tsdf_cinema(
         "render_scale": float(render_scale),
         "render_sec": render_sec,
         "splat_clean": clean_stats,
+        "planar_facade_completion": facade_comp_stats,
         "sparse_tsdf": tsdf_stats,
         "clean_shell": clean_shell_stats,
         "hero_prep": prep_info,

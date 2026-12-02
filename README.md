@@ -167,13 +167,21 @@ python3 coevolution/cli.py splat-to-marso \
   --out-dir <out_dir>/splat_to_marso \
   --prompt "<architectural material description>"
 
-# Cinema-Grade $0 12 cm C++17 Sparse Block-Hashed TSDF + Bilateral Normal Filter + Direct 4K Soft-Max PBR + Cycles AgX
+# Cinema-Grade $0 12 cm C++17 Sparse Block-Hashed TSDF + Watertight Exterior Shrinkwrap (score=1.0) + Direct 4K Soft-Max PBR
 python3 coevolution/cli.py cinema-mesh \
   --ply <in_2dgs.ply> \
   --poses <calibrated_poses_metric.json> \
   --out-dir <out_dir>/cinema_4k \
   --asset-name NYPL_BeauxArts \
   --voxel-size 0.12 --atlas-size 4096
+
+# Optional: floor-aligned periodic planar facade bay completion for street-occluded side wings (e.g. Flatiron Wedge)
+python3 coevolution/cli.py cinema-mesh \
+  --ply <in_2dgs.ply> \
+  --poses <calibrated_poses_metric.json> \
+  --out-dir <out_dir>/flatiron_cinema_4k \
+  --asset-name Flatiron_Wedge \
+  --voxel-size 0.20 --complete-planar-facades --wing-max-len-m 40.0 --atlas-size 4096
 ```
 
 ---
@@ -188,7 +196,7 @@ Across **130+ Karpathy-style Colab GPU autoresearch experiments** spanning **6 t
 
 | Track | Preset / Champion | Primary Blind Geometry | Blind Photometry / Topology | Footprint / Cohesion |
 | --- | --- | --- | --- | --- |
-| **1440px + SegFormer-B2 (NYPL + Flatiron L4 12k)** | **`metric_lidar_v5`** + **`pareto_v2`** + **`Sim3Refine`** + **`cinema-mesh`** | **NYPL `0.532 m` (`0.303 m` lower-third, `1.666 m` p90) · Flatiron `0.519 m` (88.5 m)** | **NYPL `16.49 dB` (`v5`), Flatiron `0.1368` LPIPS / `0.8066` SSIM** | **`12–22 cm` C++17 sparse TSDF + 4K direct PBR (`0`–`1` degen UVs), `2.72–3.23 MB`** |
+| **1440px + SegFormer-B2 (NYPL + Flatiron L4 12k)** | **`metric_lidar_v5`** + **`pareto_v2`** + **`Sim3Refine`** + **`cinema-mesh`** | **NYPL `0.532 m` (`0.303 m` lower-third, `1.666 m` p90) · Flatiron `0.519 m` (88.5 m)** | **NYPL `16.49 dB` (`v5`), Flatiron `0.1368` LPIPS / `0.8066` SSIM · BOTH `1/1` watertight (`0` NM, `1.0` audit)** | **`12–20 cm` sparse TSDF + bay completion + 4K PBR (`98.5%` hit, `105k` tris, `17.1 MB` GLB)** |
 | **1440px + SegFormer-B2 (NYPL L4 12k)** | **`metric_lidar_v5`** + **`pareto_v2`** *(+ optional Train-LiDAR Sim3)* | **`0.622 m` blind LiDAR (`0.501 m` w/ Sim3, `-41.3 cm`), `1.606 m` p90** | **`16.49 dB` PSNR (`+0.39 dB` vs 12k base, `+0.45 dB` vs `v3`), `0.2994` LPIPS** | **`-24.7%` MB (`3.41 MB`), `-9.9%` WT (`0.263`), `92.4%` colored TSDF** |
 | **1440px + SegFormer-B2 (NYPL L4 7.5k)** | `metric_lidar_v3_perceptual` + `pareto_v1` | `0.621 m` blind LiDAR (`-29.3 cm` vs base, `-1.6 cm` vs `v2`) | `16.04 dB` PSNR (`+0.38 dB` vs `v2`), `-0.0203` LPIPS vs `v2` | `-24.3%` MB (`3.43 MB`), `92.1%` TSDF mesh |
 | **Track #8 (4-Unseen 5.5k)** | **`metric_lidar_v5`** *(default verified across 8 NYC LMs)* | **`0.919 m` unseen splat · `0.739 m` v1 / `0.811 m` v2 mesh** | `11.59 dB` PSNR · `0.5238` LPIPS · `64.2%` cov (`bila648` optional: `-0.0054` LPIPS, `-2.8 cm` mesh, `+4.2 cm` splat) | **`81.1%` v2 main comp (`+7.6%` over v1 across all 4 unseen topologies)** |

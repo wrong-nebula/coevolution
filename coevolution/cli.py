@@ -472,6 +472,8 @@ def cmd_cinema_mesh(args: argparse.Namespace) -> int:
         atlas_size=args.atlas_size,
         render_samples=args.render_samples,
         skip_clean=bool(args.skip_clean),
+        complete_planar_facades=bool(args.complete_planar_facades),
+        wing_max_len_m=float(args.wing_max_len_m),
     )
     print(json.dumps(report, indent=2, default=str))
     return 0
@@ -685,6 +687,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--solidify-m", type=float, default=0.85, help="Inward-only SOLIDIFY shell thickness in meters (0 = open shell)")
     s.add_argument("--atlas-size", type=int, default=4096, help="Direct multi-view PBR texture resolution (default: 4096)")
     s.add_argument("--render-samples", type=int, default=48, help="Cycles AgX studio render samples (default: 48)")
+    s.add_argument("--complete-planar-facades", action="store_true", help="Complete occluded planar side wings via floor-aligned periodic bay transfer from observed front bays")
+    s.add_argument("--wing-max-len-m", type=float, default=40.0, help="Clean architectural max wing length in meters when --complete-planar-facades is enabled (default: 40.0)")
     s.set_defaults(func=cmd_cinema_mesh)
 
     return p
