@@ -720,3 +720,69 @@ def test_colored_tsdf_hole_fill_and_splat_to_marso_cli(tmp_path):
     med_r = float(np.median(rgb_r[valid_r, 0]))
     assert med_r > 0.72
 
+
+def test_sparse_tsdf_cinema_cpp_and_4k_uv_baker(tmp_path):
+    """Verify C++17 10 cm sparse block-hashed TSDF, bilateral normal denoiser, 4K UV baker & PBR synth."""
+    import xatlas
+    from PIL import Image
+    from cli import build_parser
+    from sparse_tsdf_cinema import (
+        bake_4k_multiview_albedo,
+        clean_architectural_shell,
+        extract_sparse_tsdf_mesh,
+        synthesize_4k_pbr_maps,
+    )
+
+    parser = build_parser()
+    args = parser.parse_args([
+        "cinema-mesh", "--ply", "a.ply", "--poses", "p.json", "--out-dir", "o",
+        "--voxel-size", "0.10", "--atlas-size", "4096",
+    ])
+    assert args.voxel_size == 0.10 and args.atlas_size == 4096
+    args_aud = parser.parse_args(["stage2-audit", "--blend", "b.blend", "--allow-open-shell"])
+    assert args_aud.allow_open_shell is True
+
+    H, W = 96, 96
+    K = np.array([[100.0, 0.0, 48.0], [0.0, 100.0, 48.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+    yy, xx = np.meshgrid(np.arange(H), np.arange(W), indexing="ij")
+    chk = (((xx // 8) + (yy // 8)) % 2).astype(np.float32)
+    rgb = np.stack([0.84 - 0.45 * chk, 0.78 - 0.40 * chk, 0.70 - 0.35 * chk], axis=-1)
+    views = []
+    for cx in (-1.0, 0.0, 1.0):
+        w2c = np.eye(4, dtype=np.float32)
+        w2c[0, 3] = -cx
+        views.append({
+            "w2c": w2c,
+            "K": K,
+            "z_med": np.full((H, W), 5.0, dtype=np.float32),
+            "alpha": np.ones((H, W), dtype=np.float32),
+            "cos_view": np.ones((H, W), dtype=np.float32),
+            "rgb": rgb,
+        })
+
+    v, f, ow, st = extract_sparse_tsdf_mesh(
+        views, np.array([-3.0, -3.0, 3.0], np.float32), np.array([3.0, 3.0, 7.0], np.float32), voxel_size=0.10
+    )
+    assert len(f) > 150 and abs(float(np.median(v[:, 2])) - 5.0) < 0.08
+    vc, fc, stc = clean_architectural_shell(v, f, ow, peel_rings=1, fill_holes_max_diam_m=0.0)
+    assert len(fc) > 100 and stc["n_faces"] == len(fc)
+
+    vm, idx, uvs = xatlas.parametrize(vc, fc.astype(np.uint32))
+    alb_p = tmp_path / "albedo.png"
+    bst = bake_4k_multiview_albedo(vc[vm], idx.astype(np.int32), uvs, views, alb_p, atlas_size=256)
+    assert alb_p.is_file() and bst["rgb_hit_pct"] > 85.0
+
+    # Verify RNM micro-normal + architectural roughness synthesis
+    flat_nrm = tmp_path / "nrm_geom.png"
+    flat_ao = tmp_path / "ao.png"
+    Image.fromarray(np.full((256, 256, 3), [128, 128, 255], dtype=np.uint8)).save(flat_nrm)
+    Image.fromarray(np.full((256, 256), 220, dtype=np.uint8), mode="L").save(flat_ao)
+    pbr = synthesize_4k_pbr_maps(
+        alb_p, flat_nrm, flat_ao,
+        out_normal_png=tmp_path / "nrm_final.png",
+        out_roughness_png=tmp_path / "rough_final.png",
+    )
+    assert Path(pbr["normal_png"]).is_file() and Path(pbr["roughness_png"]).is_file()
+    assert 0.35 <= pbr["roughness_mean"] <= 0.90
+
+

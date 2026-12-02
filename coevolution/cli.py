@@ -452,6 +452,31 @@ def cmd_splat_to_marso(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_cinema_mesh(args: argparse.Namespace) -> int:
+    sys.path.insert(0, str(COEVO))
+    from sparse_tsdf_cinema import run_sparse_tsdf_cinema
+
+    report = run_sparse_tsdf_cinema(
+        ply_path=args.ply,
+        poses_path=args.poses,
+        out_dir=args.out_dir,
+        asset_name=args.asset_name,
+        roi_lidar_npz=args.roi_lidar or None,
+        clean_preset=args.clean_preset,
+        voxel_size=args.voxel_size,
+        render_scale=args.render_scale,
+        max_views=args.max_views,
+        elevated_views=args.elevated_views,
+        target_tris=args.target_tris,
+        solidify_m=args.solidify_m,
+        atlas_size=args.atlas_size,
+        render_samples=args.render_samples,
+        skip_clean=bool(args.skip_clean),
+    )
+    print(json.dumps(report, indent=2, default=str))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="coevolution",
@@ -643,6 +668,24 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-preview", action="store_true", help="Skip 3-angle Blender colored preview render")
     s.add_argument("--live-marso", action="store_true", help="Submit live paid Marso 4K PBR retexture (default: $0 --dry-run preflight)")
     s.set_defaults(func=cmd_splat_to_marso)
+
+    s = sub.add_parser("cinema-mesh", help="$0 10-12 cm C++17 Sparse Block-Hashed TSDF + Bilateral Normal Filter + Direct 4K Multi-View PBR + Cycles Showcase")
+    s.add_argument("--ply", required=True, help="Input 2DGS binary .ply splat")
+    s.add_argument("--poses", required=True, help="Calibrated poses (.json with views[] or cameras .json/.npz)")
+    s.add_argument("--out-dir", required=True, help="Output directory for 10 cm high-poly, 4K PBR .glb/.blend, maps & studio renders")
+    s.add_argument("--asset-name", default="NYC_Monument")
+    s.add_argument("--roi-lidar", default="", help="Optional lidar_split_80_20.npz to anchor metric ROI bounds")
+    s.add_argument("--clean-preset", choices=["pareto_v2", "pareto_v2_compact", "pareto_v1", "quality_sharp"], default="pareto_v2")
+    s.add_argument("--skip-clean", action="store_true", help="Skip splat-clean when input PLY is already cleaned")
+    s.add_argument("--voxel-size", type=float, default=0.12, help="Sparse block-hashed TSDF voxel size in meters (default: 0.12 m)")
+    s.add_argument("--render-scale", type=float, default=0.70, help="2DGS multi-view render scale for TSDF & 4K projection (default: 0.70)")
+    s.add_argument("--max-views", type=int, default=34)
+    s.add_argument("--elevated-views", type=int, default=10)
+    s.add_argument("--target-tris", type=int, default=110000, help="Target hero watertight triangle count (default: 110000)")
+    s.add_argument("--solidify-m", type=float, default=0.85, help="Inward-only SOLIDIFY shell thickness in meters (0 = open shell)")
+    s.add_argument("--atlas-size", type=int, default=4096, help="Direct multi-view PBR texture resolution (default: 4096)")
+    s.add_argument("--render-samples", type=int, default=48, help="Cycles AgX studio render samples (default: 48)")
+    s.set_defaults(func=cmd_cinema_mesh)
 
     return p
 

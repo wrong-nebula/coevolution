@@ -166,11 +166,21 @@ python3 coevolution/cli.py splat-to-marso \
   --poses <calibrated_poses_metric.json> \
   --out-dir <out_dir>/splat_to_marso \
   --prompt "<architectural material description>"
+
+# Cinema-Grade $0 12 cm C++17 Sparse Block-Hashed TSDF + Bilateral Normal Filter + Direct 4K Soft-Max PBR + Cycles AgX
+python3 coevolution/cli.py cinema-mesh \
+  --ply <in_2dgs.ply> \
+  --poses <calibrated_poses_metric.json> \
+  --out-dir <out_dir>/cinema_4k \
+  --asset-name NYPL_BeauxArts \
+  --voxel-size 0.12 --atlas-size 4096
 ```
 
 ---
 
-## 2DGS Metric Splat Training, Post-Processing & Mesh Extraction (Colab GPU Autoresearch)
+## 2DGS Metric Splat Training, Post-Processing & Cinema-Grade Sparse TSDF → 4K PBR
+
+![Cinema-Grade $0 2DGS -> Sparse Block-Hashed TSDF -> Direct 4K Multi-View PBR Showcase across NYPL and Flatiron Wedge](docs/assets/fig_sparse_tsdf_4k_cinema.jpg)
 
 ![8-Landmark 2DGS Metric Autoresearch Benchmarks — Blind 20% LiDAR p50 Collapse, Post-Processing & Perceptual Gains Across All 8 NYC Topologies](docs/assets/fig_2dgs_autoresearch_8lm.jpg)
 
@@ -178,6 +188,7 @@ Across **130+ Karpathy-style Colab GPU autoresearch experiments** spanning **6 t
 
 | Track | Preset / Champion | Primary Blind Geometry | Blind Photometry / Topology | Footprint / Cohesion |
 | --- | --- | --- | --- | --- |
+| **1440px + SegFormer-B2 (NYPL + Flatiron L4 12k)** | **`metric_lidar_v5`** + **`pareto_v2`** + **`Sim3Refine`** + **`cinema-mesh`** | **NYPL `0.532 m` (`0.303 m` lower-third, `1.666 m` p90) · Flatiron `0.519 m` (88.5 m)** | **NYPL `16.49 dB` (`v5`), Flatiron `0.1368` LPIPS / `0.8066` SSIM** | **`12–22 cm` C++17 sparse TSDF + 4K direct PBR (`0`–`1` degen UVs), `2.72–3.23 MB`** |
 | **1440px + SegFormer-B2 (NYPL L4 12k)** | **`metric_lidar_v5`** + **`pareto_v2`** *(+ optional Train-LiDAR Sim3)* | **`0.622 m` blind LiDAR (`0.501 m` w/ Sim3, `-41.3 cm`), `1.606 m` p90** | **`16.49 dB` PSNR (`+0.39 dB` vs 12k base, `+0.45 dB` vs `v3`), `0.2994` LPIPS** | **`-24.7%` MB (`3.41 MB`), `-9.9%` WT (`0.263`), `92.4%` colored TSDF** |
 | **1440px + SegFormer-B2 (NYPL L4 7.5k)** | `metric_lidar_v3_perceptual` + `pareto_v1` | `0.621 m` blind LiDAR (`-29.3 cm` vs base, `-1.6 cm` vs `v2`) | `16.04 dB` PSNR (`+0.38 dB` vs `v2`), `-0.0203` LPIPS vs `v2` | `-24.3%` MB (`3.43 MB`), `92.1%` TSDF mesh |
 | **Track #8 (4-Unseen 5.5k)** | **`metric_lidar_v5`** *(default verified across 8 NYC LMs)* | **`0.919 m` unseen splat · `0.739 m` v1 / `0.811 m` v2 mesh** | `11.59 dB` PSNR · `0.5238` LPIPS · `64.2%` cov (`bila648` optional: `-0.0054` LPIPS, `-2.8 cm` mesh, `+4.2 cm` splat) | **`81.1%` v2 main comp (`+7.6%` over v1 across all 4 unseen topologies)** |
@@ -232,6 +243,7 @@ coevolution/
   splat_postprocess.py       # Colab-autoresearched 2DGS planar manifold snapper (pareto_v2), SH1 denoiser & Morton quantizer
   splat_mesh_extract.py      # Colored multi-view TSDF (cohesive_wide_v2), interior hole-filling & binary colored PLY/OBJ export
   splat_to_marso.py          # Turnkey $0 2DGS -> C++17 RGB+depth -> Watertight Stage-2 Blend -> Stage-3 Marso bridge
+  sparse_tsdf_cinema.py      # $0 C++17 10-22 cm sparse 8x8x8 TSDF + bilateral normal filter + direct 4K soft-max PBR & AgX showcase
   agent_sculptor.py          # Autonomous parametric mesh sculptor
   run_coevolution_v3.mjs     # End-to-end generation loop orchestrator
   village_aerial/            # Multi-building alpine village generator & Fast-SDF GI baker

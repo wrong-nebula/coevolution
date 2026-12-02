@@ -98,4 +98,5 @@ Import directly when integrating into another 3D reconstruction or world-modelin
 - [coevolution/local_mapanything.py](coevolution/local_mapanything.py): Calibrated MapAnything metric depth & sculpting guides.
 - [coevolution/mujoco_support_audit.py](coevolution/mujoco_support_audit.py): Rigid-body contact & structural support physics audit.
 - [coevolution/bake_v2_mrf_poisson.py](coevolution/bake_v2_mrf_poisson.py): Multi-view MRF + Poisson UV baker.
+- [coevolution/sparse_tsdf_cinema.py](coevolution/sparse_tsdf_cinema.py): `$0` C++17 `10–22 cm` sparse `8×8×8` block-hashed TSDF + Zheng bilateral face-normal filter + direct `4096×4096` soft-max multi-view UV albedo + Cycles high-to-low 4K normal/AO/roughness & studio AgX showcase (`coevolution/cli.py cinema-mesh`).
 - [coevolution/run_coevolution_v3.mjs](coevolution/run_coevolution_v3.mjs): Offline `$0` perception runner & guarded paid generational loop.
