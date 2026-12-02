@@ -149,13 +149,13 @@ python3 coevolution/cli.py marso-handoff \
 # Tune or re-apply albedo & PBR drift guards on saved marso_*_raw.png at $0 API cost
 python3 coevolution/cli.py reapply-guard --out-dir <out_dir>/stage3_4k
 
-# $0 Colab-autoresearched 2DGS training recipe presets & anti-pattern guardrails
-python3 coevolution/cli.py splat-recipe --preset metric_lidar_v1 --out <out_dir>/train_recipe.json
+# $0 Colab-autoresearched 2DGS training recipe presets & anti-pattern guardrails (default: metric_lidar_v2)
+python3 coevolution/cli.py splat-recipe --preset metric_lidar_v2 --out <out_dir>/train_recipe.json
 
 # $0 Colab-autoresearched 2DGS splat post-processing (-37% quantized MB, -16.9% wall thickness, +0.01 dB blind PSNR)
 python3 coevolution/cli.py splat-clean --ply <in_2dgs.ply> --out-ply <clean.ply> --out-npz <clean_q.npz> --preset pareto_v1
 
-# $0 Colab-autoresearched Track #3 2DGS -> Mesh TSDF extraction (-30.2 cm blind LiDAR p50, +27.5% main-component cohesion)
+# $0 Colab-autoresearched Track #3 2DGS -> Mesh TSDF extraction (0.466 m blind 4-landmark LiDAR p50, 79.6% main cohesion)
 python3 coevolution/cli.py splat-mesh --depth-npz <views_depth.npz> --out-obj <mesh.obj> --preset cohesive_wide_v1
 ```
 
@@ -163,14 +163,15 @@ python3 coevolution/cli.py splat-mesh --depth-npz <views_depth.npz> --out-obj <m
 
 ## 2DGS Metric Splat Training, Post-Processing & Mesh Extraction (Colab GPU Autoresearch)
 
-Across **75 Karpathy-style Colab GPU autoresearch experiments** spanning 3 tracks on in-the-wild NYC architectural landmarks (evaluated strictly on blind right-half held-out views and blind 20% spatial-block held-out LiDAR), Co-Evolution ships verified **training recipes** (`coevolution/splat_train_recipe.py`), pure-CPU `$0` **post-processing** (`coevolution/splat_postprocess.py`), and pure-CPU `$0` **TSDF mesh extraction** (`coevolution/splat_mesh_extract.py`):
+Across **92 Karpathy-style Colab GPU autoresearch experiments** spanning **4 tracks** on 4 diverse NYC architectural topologies (`nyc-guggenheim` curved rotunda, `nyc-public-library` classical facade, `nyc-flatiron-wedge` 87 m acute wedge, `nyc-haughwout` 90° cast-iron L-corner — evaluated strictly on blind right-half held-out views and blind 20% spatial-block held-out LiDAR), Co-Evolution ships verified **training recipes** (`coevolution/splat_train_recipe.py`), pure-CPU `$0` **post-processing** (`coevolution/splat_postprocess.py`), and pure-CPU `$0` **TSDF mesh extraction** (`coevolution/splat_mesh_extract.py`):
 
 | Track | Preset / Champion | Primary Blind Geometry | Blind Photometry / Topology | Footprint / Cohesion |
 | --- | --- | --- | --- | --- |
-| **Training (12k steps L4)** | `metric_lidar_v1` *(raw)* | **`-140.9 cm` (`-46.4%`) LiDAR p50** | **`+0.43 dB` PSNR, `-0.0025` LPIPS**, `+3.1%` cov | `+0.4%` WT |
+| **Track #4 (4-LM Verified)** | **`metric_lidar_v2`** *(on top of `v1`)* | **`0.700 m` splat (`-32.7 cm`) · `0.466 m` mesh (`-25.2 cm`)** | **`+0.11 dB` PSNR**, unseen Flatiron `0.400 m`, Haughwout `0.354 m` | **`-5.7%` clean WT, `79.6%` main comp** |
+| **Track #2 (12k steps L4)** | `metric_lidar_v1` *(vs Stage-A base)* | **`-140.9 cm` (`-46.4%`) LiDAR p50** | **`+0.43 dB` PSNR, `-0.0025` LPIPS**, `+3.1%` cov | `+0.4%` WT |
 | **E2E (12k + `splat-clean`)** | `metric_lidar_v1` + `pareto_v1` | **`-136.4 cm` LiDAR p50** (`+68.34` Pareto) | **`+0.29 dB` PSNR**, `+2.4%` cov | **`-9.8%` WT, `-31.5%` MB** |
-| **Post-Process (`$0` CPU)** | `pareto_v1` *(4-landmark 31-exp)* | `+0.0 cm` LiDAR drift | **`+0.01 dB` PSNR**, `99.2%` cov | **`-16.9%` WT, `-37.0%` MB** |
-| **Track #3 Mesh (`$0` CPU)** | `cohesive_wide_v1` *(M17, 5v trunc)* | **`-30.2 cm` blind mesh LiDAR p50** (`1.019 m`) | `NYPL 0.887 m` · `Guggenheim 1.151 m` | **`+27.5%` main comp (`78.9%`)** |
+| **Track #1 (`$0` CPU)** | `pareto_v1` *(4-landmark 31-exp)* | `+0.0 cm` LiDAR drift | **`+0.01 dB` PSNR**, `99.2%` cov | **`-16.9%` WT, `-37.0%` MB** |
+| **Track #3 Mesh (`$0` CPU)** | `cohesive_wide_v1` *(M17, 5v trunc)* | **`-30.2 cm` blind mesh LiDAR p50** (`+10.10` Pareto) | `NYPL 0.610 m` · `Guggenheim 0.498 m` *(w/ `v2`)* | **`+27.5%` main comp (`79.6%` w/ `v2`)** |
 | **Track #3 Mesh (`$0` CPU)** | `balanced_clean_v1` *(M16 strict)* | **`-3.1 cm` recall, `-9.2 cm` precision** | **`+1.0%` F1@50, `+0.3%` F1@25** | **`+6.3%` main comp** |
 | **Track #3 Mesh (`$0` CPU)** | `precision_cos_v1` *(M06 `alpha_cos`)* | **`-28.1 cm` building precision** | **`+1.9%` F1@50, `+1.0%` F1@25** | Grazing-angle filtered |
 

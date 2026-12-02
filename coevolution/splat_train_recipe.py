@@ -45,9 +45,13 @@ class Splat2DGSTrainRecipe:
     # Photometric / Spherical Harmonics
     max_sh_deg: int = 1
     w_ssim: float = 0.20
+    w_grad: float = 0.0
     rob_q: float = 0.92
     rob_floor: float = 0.15
     w_sky: float = 0.22
+    # Geometry Initialization (Track #4)
+    dense_lidar_seed: bool = False
+    init_pca_normals: bool = False
     # 2DGS Surface Planarity
     w_nrm: float = 0.04
     w_dist: float = 0.06
@@ -55,16 +59,22 @@ class Splat2DGSTrainRecipe:
     surf_start_frac: float = 0.20
     # Metric 80%-Train-LiDAR Depth Supervision (zero holdout leakage)
     w_depth: float = 0.04
+    depth_w_early: float | None = None
+    depth_w_late: float | None = None
+    depth_anneal_start: float = 0.50
     depth_beta: float = 0.25
     depth_gate: float = 3.0
     depth_both: bool = False
     depth_start_frac: float = 0.10
+    fine_zbuf: bool = False
     # Per-Image Bilateral Appearance Grid (zero-mean centered)
     bila_lr: float = 2.0e-3
     bila_tv_w: float = 0.015
     bila_gl: int = 6
+    bila_freeze_frac: float = 0.0
     # Densification & Regularization
     use_mcmc: bool = False
+    soft_op_decay: bool = False
     grow_grad2d: float = 0.0002
     prune_opa: float = 0.02
     cap_max: int = 180_000
@@ -120,6 +130,34 @@ class Splat2DGSTrainRecipe:
 
 
 TRAIN_PRESETS: dict[str, Splat2DGSTrainRecipe] = {
+    "metric_lidar_v2": Splat2DGSTrainRecipe(
+        name="metric_lidar_v2",
+        description=(
+            "Track #4 4-landmark verified champion (N15/V3, +16.07 raw / +15.73 clean Pareto ON TOP OF v1 "
+            "across Guggenheim, NYPL, unseen Flatiron Wedge & unseen Haughwout): dense visible 80%-train-LiDAR "
+            "seeding + k=16 PCA tangent-normal quaternion init + annealed dual depth (0.35->0.05, gate=4.5, "
+            "beta=0.08, fine Z-buf) + 12% bilagrid warmup freeze + smooth opacity decay (cap 240k) + Sobel edge "
+            "loss (0.12). Delivers 0.700 m raw splat / 0.466 m Track #3 TSDF mesh blind 20% LiDAR p50 (-32.7 cm "
+            "splat / -25.2 cm mesh over v1), +0.11 dB PSNR, -5.7% clean wall thickness, 79.6% main mesh cohesion."
+        ),
+        dense_lidar_seed=True,
+        init_pca_normals=True,
+        w_depth=0.35,
+        depth_w_early=0.35,
+        depth_w_late=0.05,
+        depth_anneal_start=0.50,
+        depth_beta=0.08,
+        depth_gate=4.5,
+        depth_both=True,
+        depth_start_frac=0.10,
+        fine_zbuf=True,
+        bila_freeze_frac=0.12,
+        bila_tv_w=0.025,
+        soft_op_decay=True,
+        cap_max=240_000,
+        w_grad=0.12,
+        recommended_postprocess_preset="pareto_v1",
+    ),
     "metric_lidar_v1": Splat2DGSTrainRecipe(
         name="metric_lidar_v1",
         description=(
@@ -175,10 +213,12 @@ AUTORESEARCH_GUARDRAILS: dict[str, str] = {
     "no_mcmc_2dgs": "Use DefaultStrategy(key_for_gradient='gradient_2dgs'), not MCMCStrategy (-11.8% cov, +2.98 m LiDAR).",
     "keep_bilagrid_tv": "Keep bila_lr <= 0.003 and bila_tv_w >= 0.012 (agile 0.005/0.005 lost -0.51 dB blind PSNR).",
     "keep_rob_q_conservative": "Keep rob_q >= 0.90 (0.82-0.85 lost -0.09 to -0.31 dB blind PSNR).",
+    "no_unsupervised_half_res_warmup": "Do not disable LiDAR depth during 0.5x warmup (N07 caused +60.1 cm blind LiDAR drift).",
+    "no_unanchored_pose_opt": "Fixed ALIKED+LightGlue poses outperformed soft SE(3) pose refinement (N08 -0.88 Pareto).",
 }
 
 
-def get_train_recipe(preset: str = "metric_lidar_v1", **overrides: Any) -> Splat2DGSTrainRecipe:
+def get_train_recipe(preset: str = "metric_lidar_v2", **overrides: Any) -> Splat2DGSTrainRecipe:
     """Return a validated `Splat2DGSTrainRecipe` from a named preset with optional field overrides."""
     if preset not in TRAIN_PRESETS:
         raise ValueError(f"Unknown 2DGS training preset '{preset}'. Choose from: {sorted(TRAIN_PRESETS)}")

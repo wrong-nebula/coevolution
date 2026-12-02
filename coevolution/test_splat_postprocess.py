@@ -90,7 +90,14 @@ def test_splat_train_recipes_and_guardrails(tmp_path: Path):
         recipe = get_train_recipe(name)
         assert recipe.validate() == [], f"Preset {name} triggered unexpected warnings: {recipe.validate()}"
 
-    # Verified 5,500-step metric LiDAR champion parameters
+    # Verified Track #4 4-landmark champion (`metric_lidar_v2`, default)
+    v2 = get_train_recipe("metric_lidar_v2")
+    assert v2.dense_lidar_seed is True and v2.init_pca_normals is True
+    assert v2.depth_w_early == 0.35 and v2.depth_w_late == 0.05 and v2.depth_gate == 4.5
+    assert v2.soft_op_decay is True and v2.bila_freeze_frac == 0.12 and v2.fine_zbuf is True
+    assert v2.validate() == []
+
+    # Verified 5,500-step / 12,000-step metric LiDAR v1 parameters
     champ = get_train_recipe("metric_lidar_v1")
     assert champ.w_depth == 0.16
     assert champ.depth_beta == 0.12
