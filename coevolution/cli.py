@@ -474,9 +474,75 @@ def cmd_cinema_mesh(args: argparse.Namespace) -> int:
         skip_clean=bool(args.skip_clean),
         complete_planar_facades=bool(args.complete_planar_facades),
         wing_max_len_m=float(args.wing_max_len_m),
+        use_qef=bool(args.qef),
+        qef_reg=float(args.qef_reg),
     )
     print(json.dumps(report, indent=2, default=str))
     return 0
+
+
+def cmd_repair_guard(args: argparse.Namespace) -> int:
+    sys.path.insert(0, str(COEVO))
+    import trimesh
+    from mesh_repair_guard import ensure_outward_winding, two_pass_ray_bake
+
+    loaded = trimesh.load(args.mesh, force="mesh")
+    if isinstance(loaded, trimesh.Scene):
+        loaded = trimesh.util.concatenate(list(loaded.geometry.values()))
+    w_res = ensure_outward_winding(loaded.vertices, loaded.faces)
+    out: dict[str, object] = {
+        "mesh": str(Path(args.mesh).resolve()),
+        "verts": int(len(loaded.vertices)),
+        "faces": int(len(loaded.faces)),
+        "is_watertight": w_res.is_watertight,
+        "winding_was_inverted": w_res.was_inverted,
+        "signed_volume_before": round(w_res.signed_volume_before, 6),
+        "signed_volume_after": round(w_res.signed_volume_after, 6),
+        "outward_score_before": round(w_res.outward_score_before, 5),
+        "outward_score_after": round(w_res.outward_score_after, 5),
+    }
+    if args.out_mesh:
+        fixed = trimesh.Trimesh(vertices=loaded.vertices, faces=w_res.faces, process=False)
+        out_p = Path(args.out_mesh)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        fixed.export(out_p)
+        out["out_mesh"] = str(out_p.resolve())
+    if args.highpoly:
+        hp = trimesh.load(args.highpoly, force="mesh")
+        if isinstance(hp, trimesh.Scene):
+            hp = trimesh.util.concatenate(list(hp.geometry.values()))
+        bake = two_pass_ray_bake(
+            loaded.vertices,
+            w_res.faces,
+            hp.vertices,
+            hp.faces,
+            short_ray_frac=float(args.short_ray_frac),
+            long_ray_frac=float(args.long_ray_frac),
+            min_normal_dot=float(args.min_normal_dot),
+        )
+        out["two_pass_ray_bake"] = bake.stats
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+def cmd_ipr_audit(args: argparse.Namespace) -> int:
+    sys.path.insert(0, str(COEVO))
+    from ipr_critic import IPRCritic
+
+    code = Path(args.script).read_text(encoding="utf-8")
+    exec_stats = None
+    if args.mesh:
+        import trimesh
+
+        m = trimesh.load(args.mesh, force="mesh")
+        if isinstance(m, trimesh.Scene):
+            m = trimesh.util.concatenate(list(m.geometry.values()))
+        ext = m.bounds[1] - m.bounds[0] if len(m.vertices) else [0.0, 0.0, 0.0]
+        exec_stats = {"tris": int(len(m.faces)), "max_extent_m": float(max(ext))}
+    critic = IPRCritic(accept_threshold=float(args.threshold))
+    verdict = critic.evaluate(code, args.image or None, executed_mesh_stats=exec_stats)
+    print(json.dumps(verdict.to_dict(), indent=2))
+    return 0 if verdict.accepted else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -689,7 +755,25 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--render-samples", type=int, default=48, help="Cycles AgX studio render samples (default: 48)")
     s.add_argument("--complete-planar-facades", action="store_true", help="Complete occluded planar side wings via floor-aligned periodic bay transfer from observed front bays")
     s.add_argument("--wing-max-len-m", type=float, default=40.0, help="Clean architectural max wing length in meters when --complete-planar-facades is enabled (default: 40.0)")
+    s.add_argument("--qef", action="store_true", help="Use NVIDIA tight-AABB-clamped Hermite QEF Dual Contouring instead of Surface Nets for sharper 90-deg cornices/reveals")
+    s.add_argument("--qef-reg", type=float, default=0.05, help="Tikhonov regularization weight for Hermite QEF Dual Contouring (default: 0.05)")
     s.set_defaults(func=cmd_cinema_mesh)
+
+    s = sub.add_parser("repair-guard", help="$0 outward-winding guard and two-pass short/long-ray retopo bake verifier on any mesh")
+    s.add_argument("--mesh", required=True, help="Input mesh (.glb/.obj/.ply) to audit/fix winding")
+    s.add_argument("--out-mesh", default="", help="Optional output path for winding-corrected mesh")
+    s.add_argument("--highpoly", default="", help="Optional high-poly source mesh to verify two-pass short/long-ray bake")
+    s.add_argument("--short-ray-frac", type=float, default=0.015)
+    s.add_argument("--long-ray-frac", type=float, default=0.06)
+    s.add_argument("--min-normal-dot", type=float, default=0.25)
+    s.set_defaults(func=cmd_repair_guard)
+
+    s = sub.add_parser("ipr-audit", help="$0 Joint Image+Program Reward (IPR) critic for procedural builder scripts + renders")
+    s.add_argument("--script", required=True, help="Builder Python script to strip & analyze")
+    s.add_argument("--image", default="", help="Optional rendered contact-sheet PNG")
+    s.add_argument("--mesh", default="", help="Optional exported .glb/.obj mesh for executed-geometry cross-check")
+    s.add_argument("--threshold", type=float, default=0.65)
+    s.set_defaults(func=cmd_ipr_audit)
 
     return p
 

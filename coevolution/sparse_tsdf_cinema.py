@@ -153,6 +153,8 @@ extern "C" void* sparse_tsdf_extract_cpp(
     float near_plane,
     float far_plane,
     int32_t gap_close_passes,
+    int32_t use_qef,
+    float qef_reg,
     int32_t* out_n_verts,
     int32_t* out_n_faces
 ) {
@@ -456,23 +458,77 @@ extern "C" void* sparse_tsdf_extract_cpp(
                     if (!all_obs || !has_neg || !has_pos) continue;
 
                     float vx = 0.0f, vy = 0.0f, vz = 0.0f;
+                    float bmin_x = 1e9f, bmin_y = 1e9f, bmin_z = 1e9f;
+                    float bmax_x = -1e9f, bmax_y = -1e9f, bmax_z = -1e9f;
                     int cross_cnt = 0;
+                    // Exact NVIDIA tight trilinear voxel AABB Z(s) zero-corner initialization
+                    if (use_qef) {
+                        for (int c = 0; c < 8; ++c) {
+                            if (cv[c] == 0.0f) {
+                                bmin_x = std::min(bmin_x, COFFS[c][0]); bmax_x = std::max(bmax_x, COFFS[c][0]);
+                                bmin_y = std::min(bmin_y, COFFS[c][1]); bmax_y = std::max(bmax_y, COFFS[c][1]);
+                                bmin_z = std::min(bmin_z, COFFS[c][2]); bmax_z = std::max(bmax_z, COFFS[c][2]);
+                            }
+                        }
+                    }
+                    float a00 = 0.0f, a01 = 0.0f, a02 = 0.0f, a11 = 0.0f, a12 = 0.0f, a22 = 0.0f;
+                    float rhs0 = 0.0f, rhs1 = 0.0f, rhs2 = 0.0f;
                     for (int e = 0; e < 12; ++e) {
                         const int a = EDGES_12[e][0], b_i = EDGES_12[e][1];
                         if ((cv[a] < 0.0f) != (cv[b_i] < 0.0f)) {
                             const float denom = cv[a] - cv[b_i];
                             const float t = std::max(0.0f, std::min(1.0f, (std::fabs(denom) > 1e-6f) ? (cv[a] / denom) : 0.5f));
-                            vx += COFFS[a][0] * (1.0f - t) + COFFS[b_i][0] * t;
-                            vy += COFFS[a][1] * (1.0f - t) + COFFS[b_i][1] * t;
-                            vz += COFFS[a][2] * (1.0f - t) + COFFS[b_i][2] * t;
+                            const float px = COFFS[a][0] * (1.0f - t) + COFFS[b_i][0] * t;
+                            const float py = COFFS[a][1] * (1.0f - t) + COFFS[b_i][1] * t;
+                            const float pz = COFFS[a][2] * (1.0f - t) + COFFS[b_i][2] * t;
+                            vx += px; vy += py; vz += pz;
                             cross_cnt++;
+                            if (use_qef) {
+                                bmin_x = std::min(bmin_x, px); bmax_x = std::max(bmax_x, px);
+                                bmin_y = std::min(bmin_y, py); bmax_y = std::max(bmax_y, py);
+                                bmin_z = std::min(bmin_z, pz); bmax_z = std::max(bmax_z, pz);
+                                const float u1 = 1.0f - px, v1 = 1.0f - py, w1 = 1.0f - pz;
+                                float gx = (cv[1]-cv[0])*v1*w1 + (cv[3]-cv[2])*py*w1 + (cv[5]-cv[4])*v1*pz + (cv[7]-cv[6])*py*pz;
+                                float gy = (cv[2]-cv[0])*u1*w1 + (cv[3]-cv[1])*px*w1 + (cv[6]-cv[4])*u1*pz + (cv[7]-cv[5])*px*pz;
+                                float gz = (cv[4]-cv[0])*u1*v1 + (cv[5]-cv[1])*px*v1 + (cv[6]-cv[2])*u1*py + (cv[7]-cv[3])*px*py;
+                                const float gn = std::sqrt(gx*gx + gy*gy + gz*gz);
+                                if (gn > 1e-7f) {
+                                    gx /= gn; gy /= gn; gz /= gn;
+                                    const float d = gx * px + gy * py + gz * pz;
+                                    a00 += gx * gx; a01 += gx * gy; a02 += gx * gz;
+                                    a11 += gy * gy; a12 += gy * gz; a22 += gz * gz;
+                                    rhs0 += gx * d; rhs1 += gy * d; rhs2 += gz * d;
+                                }
+                            }
                         }
                     }
                     const float inv_c = 1.0f / static_cast<float>(std::max(cross_cnt, 1));
+                    float fx_l = vx * inv_c, fy_l = vy * inv_c, fz_l = vz * inv_c;
+                    if (use_qef && bmin_x <= bmax_x) {
+                        const float lam = std::max(1e-4f, qef_reg);
+                        const float m00 = a00 + lam, m01 = a01, m02 = a02;
+                        const float m11 = a11 + lam, m12 = a12, m22 = a22 + lam;
+                        const float b0 = rhs0 + lam * fx_l;
+                        const float b1 = rhs1 + lam * fy_l;
+                        const float b2 = rhs2 + lam * fz_l;
+                        const float c00 = m11*m22 - m12*m12;
+                        const float c01 = -(m01*m22 - m12*m02);
+                        const float c02 = m01*m12 - m11*m02;
+                        const float c11 = m00*m22 - m02*m02;
+                        const float c12 = -(m00*m12 - m01*m02);
+                        const float c22 = m00*m11 - m01*m01;
+                        const float det = m00*c00 + m01*c01 + m02*c02;
+                        if (std::fabs(det) > 1e-9f) {
+                            const float idet = 1.0f / det;
+                            fx_l = std::max(bmin_x, std::min(bmax_x, (c00*b0 + c01*b1 + c02*b2) * idet));
+                            fy_l = std::max(bmin_y, std::min(bmax_y, (c01*b0 + c11*b1 + c12*b2) * idet));
+                            fz_l = std::max(bmin_z, std::min(bmax_z, (c02*b0 + c12*b1 + c22*b2) * idet));
+                        }
+                    }
                     const int32_t vid = static_cast<int32_t>(res->verts.size() / 3);
-                    res->verts.push_back(rx0 + (static_cast<float>(gx) + vx * inv_c) * voxel_size);
-                    res->verts.push_back(ry0 + (static_cast<float>(gy) + vy * inv_c) * voxel_size);
-                    res->verts.push_back(rz0 + (static_cast<float>(gz) + vz * inv_c) * voxel_size);
+                    res->verts.push_back(rx0 + (static_cast<float>(gx) + fx_l) * voxel_size);
+                    res->verts.push_back(ry0 + (static_cast<float>(gy) + fy_l) * voxel_size);
+                    res->verts.push_back(rz0 + (static_cast<float>(gz) + fz_l) * voxel_size);
                     res->obs_w.push_back(w_sum_c * 0.125f);
                     cell_to_vid.emplace(pack_brick_key(gx, gy, gz), vid);
                 }
@@ -999,6 +1055,7 @@ def _load_cinema_cpp_lib() -> ctypes.CDLL:
         f32p, f32p, f32p, f32p, f32p, f32p,
         ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
         ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_int32,
+        ctypes.c_int32, ctypes.c_float,
         i32p, i32p,
     ]
     lib.sparse_tsdf_copy_and_free.restype = None
@@ -1086,8 +1143,10 @@ def extract_sparse_tsdf_mesh(
     bilateral_normal_iters: int = 6,
     bilateral_vertex_iters: int = 4,
     bilateral_sigma_r: float = 0.30,
+    use_qef: bool = False,
+    qef_reg: float = 0.05,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
-    """Run C++17 8x8x8 sparse block-hashed TSDF + Surface Nets + Bilateral Normal Denoising."""
+    """Run C++17 8x8x8 sparse block-hashed TSDF + Surface Nets (or NVIDIA-clamped Hermite QEF) + Bilateral Denoising."""
     t0 = time.perf_counter()
     lib = _load_cinema_cpp_lib()
     pk = _pack_views_flat(views)
@@ -1117,6 +1176,8 @@ def extract_sparse_tsdf_mesh(
         float(near_plane),
         float(far_plane),
         int(gap_close_passes),
+        1 if use_qef else 0,
+        float(qef_reg),
         ctypes.byref(n_v),
         ctypes.byref(n_f),
     )
@@ -1148,6 +1209,7 @@ def extract_sparse_tsdf_mesh(
     t_den = time.perf_counter() - t_den0
     return verts, faces, obs_w, {
         "voxel_size_m": round(float(voxel_size), 4),
+        "use_qef": bool(use_qef),
         "n_verts_raw": nv,
         "n_faces_raw": nf,
         "tsdf_sec": round(t_tsdf, 2),
@@ -2443,6 +2505,8 @@ def run_sparse_tsdf_cinema(
     skip_clean: bool = False,
     complete_planar_facades: bool = False,
     wing_max_len_m: float = 40.0,
+    use_qef: bool = False,
+    qef_reg: float = 0.05,
 ) -> dict[str, Any]:
     """End-to-end $0 Cinema-Grade 2DGS -> 10-12 cm Sparse TSDF -> 4K PBR GLB & Cycles Showcase."""
     import xatlas
@@ -2527,7 +2591,7 @@ def run_sparse_tsdf_cinema(
 
     # Step 3: C++17 10-12 cm Sparse Block-Hashed TSDF + Bilateral Face-Normal Denoising
     verts_hp, faces_hp, obs_w, tsdf_stats = extract_sparse_tsdf_mesh(
-        views, roi_min, roi_max, voxel_size=float(voxel_size)
+        views, roi_min, roi_max, voxel_size=float(voxel_size), use_qef=bool(use_qef), qef_reg=float(qef_reg)
     )
     verts_hp, faces_hp, clean_shell_stats = clean_architectural_shell(
         verts_hp, faces_hp, obs_w, fringe_obs_quantile=0.04, peel_rings=2, min_comp_frac=0.55, fill_holes_max_diam_m=10.0

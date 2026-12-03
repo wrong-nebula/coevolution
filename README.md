@@ -175,13 +175,19 @@ python3 coevolution/cli.py cinema-mesh \
   --asset-name NYPL_BeauxArts \
   --voxel-size 0.12 --atlas-size 4096
 
-# Optional: floor-aligned periodic planar facade bay completion for street-occluded side wings (e.g. Flatiron Wedge)
+# Optional: floor-aligned periodic planar facade bay completion + NVIDIA tight-AABB Hermite QEF Dual Contouring (`--qef`)
 python3 coevolution/cli.py cinema-mesh \
   --ply <in_2dgs.ply> \
   --poses <calibrated_poses_metric.json> \
   --out-dir <out_dir>/flatiron_cinema_4k \
   --asset-name Flatiron_Wedge \
-  --voxel-size 0.20 --complete-planar-facades --wing-max-len-m 40.0 --atlas-size 4096
+  --voxel-size 0.20 --complete-planar-facades --wing-max-len-m 40.0 --qef --atlas-size 4096
+
+# $0 outward-winding guard & two-pass short/long-ray retopo bake verifier (eliminates thin-wall opposite-side bleed)
+python3 coevolution/cli.py repair-guard --mesh <lowpoly.glb> --highpoly <highpoly.obj> --out-mesh <fixed.glb>
+
+# $0 sound Joint Image+Program Reward (IPR) critic for procedural builder scripts + contact-sheet renders
+python3 coevolution/cli.py ipr-audit --script <build.py> --image <contact_sheet.png> --mesh <asset.glb>
 ```
 
 ---
@@ -232,7 +238,9 @@ SKILL.md                     # Drop-in agent skill specification
 coevolution/
   cli.py                     # Unified agent & human CLI dispatcher
   paths.py / paths.mjs       # Zero-hardcoded-path environment & tool resolver
-  pipeline.py                # Unified ClosedLoopController, offline DAG & certificate.json
+  pipeline.py                # Unified ClosedLoopController, anchor-bounded Pareto, Tardigrade event log & certificate.json
+  mesh_repair_guard.py       # Outward-winding guard, two-pass short/long-ray baker, dihedral per-face voting & deterministic TriMask3DRepair
+  ipr_critic.py              # Sound Joint Image+Program Reward (IPR) critic, Freehand live budget meter & process-group timeout runner
   instancerecon_volumes.py   # Multi-view mask lifting, HiGHS MILP N=4 coloring, colored TSDF & Marching Cubes
   nbv_planner.py             # Next-Best-View adaptive camera planner
   sculpt_backend.py          # Universal watertight manifold3d CSG & mesh boolean sculptor

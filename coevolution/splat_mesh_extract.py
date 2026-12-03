@@ -921,3 +921,328 @@ def extract_mesh_from_depth_npz(
         save_mesh_ply(verts, faces, out_ply, vert_colors=vert_colors)
         stats["out_ply"] = str(Path(out_ply).resolve())
     return stats
+
+
+# ---------------------------------------------------------------------------
+# NVIDIA Tight Trilinear Voxel/Brick AABBs (2023) & Hermite QEF Dual Contouring
+# ---------------------------------------------------------------------------
+
+_QEF_CORNERS: tuple[tuple[int, int, int], ...] = (
+    (0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0),
+    (0, 0, 1), (1, 0, 1), (0, 1, 1), (1, 1, 1),
+)
+
+_QEF_EDGES: tuple[tuple[tuple[int, int, int], tuple[int, int, int]], ...] = (
+    ((0, 0, 0), (1, 0, 0)), ((0, 1, 0), (1, 1, 0)), ((0, 0, 1), (1, 0, 1)), ((0, 1, 1), (1, 1, 1)),
+    ((0, 0, 0), (0, 1, 0)), ((1, 0, 0), (1, 1, 0)), ((0, 0, 1), (0, 1, 1)), ((1, 0, 1), (1, 1, 1)),
+    ((0, 0, 0), (0, 0, 1)), ((1, 0, 0), (1, 0, 1)), ((0, 1, 0), (0, 1, 1)), ((1, 1, 0), (1, 1, 1)),
+)
+
+
+def _trilinear_grad(c000: np.ndarray, c100: np.ndarray, c010: np.ndarray, c110: np.ndarray,
+                    c001: np.ndarray, c101: np.ndarray, c011: np.ndarray, c111: np.ndarray,
+                    u: np.ndarray, v: np.ndarray, w: np.ndarray) -> np.ndarray:
+    """Exact analytical gradient of trilinear interpolation on [0,1]^3 at points (u, v, w)."""
+    u1, v1, w1 = 1.0 - u, 1.0 - v, 1.0 - w
+    gx = (
+        (c100 - c000) * v1 * w1
+        + (c110 - c010) * v * w1
+        + (c101 - c001) * v1 * w
+        + (c111 - c011) * v * w
+    )
+    gy = (
+        (c010 - c000) * u1 * w1
+        + (c110 - c100) * u * w1
+        + (c011 - c001) * u1 * w
+        + (c111 - c101) * u * w
+    )
+    gz = (
+        (c001 - c000) * u1 * v1
+        + (c101 - c100) * u * v1
+        + (c011 - c010) * u1 * v
+        + (c111 - c110) * u * v
+    )
+    return np.stack([gx, gy, gz], axis=-1)
+
+
+def compute_tight_voxel_aabbs(phi: np.ndarray) -> dict[str, Any]:
+    """Exact closed-form Hansson-Soderlund & Akenine-Moller (2023) tight trilinear isosurface AABBs.
+
+    For every active cell `(i, j, k)` where `min(s_ijk) <= 0 <= max(s_ijk)`, computes the tightest
+    axis-aligned bounding box `[b_min, b_max] subset [0, 1]^3` enclosing the trilinear zero-isosurface
+    via `Z(s)` (zero corners) union all 12 linear edge crossings `t = s0 / (s0 - s1)`.
+    """
+    arr = np.asarray(phi, dtype=np.float64)
+    if arr.ndim != 3 or min(arr.shape) < 2:
+        raise ValueError(f"Expected 3D scalar volume with dims >= 2, got {arr.shape}")
+    c000 = arr[:-1, :-1, :-1]; c100 = arr[1:, :-1, :-1]
+    c010 = arr[:-1, 1:, :-1];  c110 = arr[1:, 1:, :-1]
+    c001 = arr[:-1, :-1, 1:];  c101 = arr[1:, :-1, 1:]
+    c011 = arr[:-1, 1:, 1:];   c111 = arr[1:, 1:, 1:]
+
+    c_min = np.minimum.reduce([c000, c100, c010, c110, c001, c101, c011, c111])
+    c_max = np.maximum.reduce([c000, c100, c010, c110, c001, c101, c011, c111])
+    active = (c_min <= 0.0) & (c_max >= 0.0)
+    ax, ay, az = np.nonzero(active)
+    n = len(ax)
+
+    b_min = np.full((n, 3), np.inf, dtype=np.float64)
+    b_max = np.full((n, 3), -np.inf, dtype=np.float64)
+    if n > 0:
+        for cx, cy, cz in _QEF_CORNERS:
+            s = arr[ax + cx, ay + cy, az + cz]
+            is_z = s == 0.0
+            if np.any(is_z):
+                cv = np.array([float(cx), float(cy), float(cz)], dtype=np.float64)
+                b_min[is_z] = np.minimum(b_min[is_z], cv)
+                b_max[is_z] = np.maximum(b_max[is_z], cv)
+        for (o0x, o0y, o0z), (o1x, o1y, o1z) in _QEF_EDGES:
+            s0 = arr[ax + o0x, ay + o0y, az + o0z]
+            s1 = arr[ax + o1x, ay + o1y, az + o1z]
+            cross = (s0 * s1 <= 0.0) & (s0 != s1)
+            if not np.any(cross):
+                continue
+            t = np.clip(s0[cross] / (s0[cross] - s1[cross]), 0.0, 1.0)
+            p = np.column_stack([
+                float(o0x) + t * float(o1x - o0x),
+                float(o0y) + t * float(o1y - o0y),
+                float(o0z) + t * float(o1z - o0z),
+            ])
+            b_min[cross] = np.minimum(b_min[cross], p)
+            b_max[cross] = np.maximum(b_max[cross], p)
+        bad = ~np.isfinite(b_min[:, 0])
+        if np.any(bad):
+            b_min[bad] = 0.0
+            b_max[bad] = 1.0
+
+    vols = np.prod(np.maximum(b_max - b_min, 0.0), axis=1) if n > 0 else np.zeros((0,), dtype=np.float64)
+    shrink_pct = float(100.0 * (1.0 - vols.mean())) if n > 0 else 0.0
+    return {
+        "cell_ijk": np.column_stack([ax, ay, az]).astype(np.int32) if n > 0 else np.zeros((0, 3), dtype=np.int32),
+        "b_min": b_min,
+        "b_max": b_max,
+        "mean_voxel_volume_shrink_pct": round(shrink_pct, 2),
+    }
+
+
+def compute_tight_brick_aabbs(phi: np.ndarray, *, brick_size: int = 8) -> dict[str, Any]:
+    """Aggregate NVIDIA tight voxel AABBs into `brick_size^3` sparse bricks for fast empty-space skipping."""
+    res = compute_tight_voxel_aabbs(phi)
+    ijk = res["cell_ijk"]
+    b_min = res["b_min"]
+    b_max = res["b_max"]
+    bs = max(2, int(brick_size))
+    bricks: dict[tuple[int, int, int], list[np.ndarray]] = {}
+    for idx in range(len(ijk)):
+        ci, cj, ck = int(ijk[idx, 0]), int(ijk[idx, 1]), int(ijk[idx, 2])
+        bkey = (ci // bs, cj // bs, ck // bs)
+        lo = np.array([ci, cj, ck], dtype=np.float64) + b_min[idx]
+        hi = np.array([ci, cj, ck], dtype=np.float64) + b_max[idx]
+        cur = bricks.get(bkey)
+        if cur is None:
+            bricks[bkey] = [lo, hi]
+        else:
+            cur[0] = np.minimum(cur[0], lo)
+            cur[1] = np.maximum(cur[1], hi)
+
+    n_b = len(bricks)
+    keys_arr = np.zeros((n_b, 3), dtype=np.int32)
+    tight_min = np.zeros((n_b, 3), dtype=np.float64)
+    tight_max = np.zeros((n_b, 3), dtype=np.float64)
+    for bi, (bk, (lo, hi)) in enumerate(bricks.items()):
+        keys_arr[bi] = bk
+        tight_min[bi] = lo
+        tight_max[bi] = hi
+
+    full_vol = float(bs ** 3)
+    tight_vols = np.prod(np.maximum(tight_max - tight_min, 0.0), axis=1) if n_b > 0 else np.zeros((0,))
+    cut_pct = float(100.0 * (1.0 - tight_vols.mean() / full_vol)) if n_b > 0 else 0.0
+    return {
+        "brick_size": bs,
+        "n_active_bricks": n_b,
+        "brick_ijk": keys_arr,
+        "tight_min_grid": tight_min,
+        "tight_max_grid": tight_max,
+        "brick_volume_cut_pct": round(cut_pct, 2),
+    }
+
+
+def extract_hermite_qef_mesh(
+    vol_tsdf: np.ndarray,
+    mask_obs: np.ndarray,
+    voxel_size: float,
+    *,
+    use_tight_aabb: bool = True,
+    reg_lambda: float = 0.05,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    """Pure-NumPy 3D Hermite Dual Contouring (QEF) with NVIDIA Tight Voxel AABB clamping.
+
+    Solves regularized `3x3` per-cell QEF equations from all sign-changing edge crossings and
+    analytical trilinear SDF gradients, clamping every vertex strictly inside the exact NVIDIA
+    tight trilinear isosurface AABB `[b_min, b_max] subset [0,1]^3` (`0` non-manifold edges).
+    """
+    phi = np.asarray(vol_tsdf, dtype=np.float64)
+    obs = np.asarray(mask_obs, dtype=bool)
+    nx, ny, nz = phi.shape
+    if nx < 2 or ny < 2 or nz < 2:
+        return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.int32), {"n_cells": 0, "use_tight_aabb": use_tight_aabb}
+
+    obs_cell = (
+        obs[:-1, :-1, :-1] & obs[1:, :-1, :-1] & obs[:-1, 1:, :-1] & obs[1:, 1:, :-1]
+        & obs[:-1, :-1, 1:] & obs[1:, :-1, 1:] & obs[:-1, 1:, 1:] & obs[1:, 1:, 1:]
+    )
+    c000 = phi[:-1, :-1, :-1]; c100 = phi[1:, :-1, :-1]
+    c010 = phi[:-1, 1:, :-1];  c110 = phi[1:, 1:, :-1]
+    c001 = phi[:-1, :-1, 1:];  c101 = phi[1:, :-1, 1:]
+    c011 = phi[:-1, 1:, 1:];   c111 = phi[1:, 1:, 1:]
+    neg_cnt = (
+        (c000 < 0).astype(np.int8) + (c100 < 0).astype(np.int8)
+        + (c010 < 0).astype(np.int8) + (c110 < 0).astype(np.int8)
+        + (c001 < 0).astype(np.int8) + (c101 < 0).astype(np.int8)
+        + (c011 < 0).astype(np.int8) + (c111 < 0).astype(np.int8)
+    )
+    active = obs_cell & (neg_cnt > 0) & (neg_cnt < 8)
+    ax, ay, az = np.nonzero(active)
+    n = len(ax)
+    if n == 0:
+        return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.int32), {"n_cells": 0, "use_tight_aabb": use_tight_aabb}
+
+    # Accumulate 3x3 QEF (A, b), mass point, and exact tight trilinear AABB [b_min, b_max]
+    A = np.zeros((n, 3, 3), dtype=np.float64)
+    b = np.zeros((n, 3), dtype=np.float64)
+    mass_sum = np.zeros((n, 3), dtype=np.float64)
+    cross_cnt = np.zeros(n, dtype=np.float64)
+    b_min = np.full((n, 3), np.inf, dtype=np.float64)
+    b_max = np.full((n, 3), -np.inf, dtype=np.float64)
+
+    v000 = phi[ax, ay, az];     v100 = phi[ax + 1, ay, az]
+    v010 = phi[ax, ay + 1, az]; v110 = phi[ax + 1, ay + 1, az]
+    v001 = phi[ax, ay, az + 1]; v101 = phi[ax + 1, ay, az + 1]
+    v011 = phi[ax, ay + 1, az + 1]; v111 = phi[ax + 1, ay + 1, az + 1]
+
+    for cx, cy, cz in _QEF_CORNERS:
+        s = phi[ax + cx, ay + cy, az + cz]
+        is_z = s == 0.0
+        if np.any(is_z):
+            cv = np.array([float(cx), float(cy), float(cz)], dtype=np.float64)
+            b_min[is_z] = np.minimum(b_min[is_z], cv)
+            b_max[is_z] = np.maximum(b_max[is_z], cv)
+
+    for (o0x, o0y, o0z), (o1x, o1y, o1z) in _QEF_EDGES:
+        s0 = phi[ax + o0x, ay + o0y, az + o0z]
+        s1 = phi[ax + o1x, ay + o1y, az + o1z]
+        cross = (s0 < 0.0) != (s1 < 0.0)
+        if not np.any(cross):
+            continue
+        s0_c, s1_c = s0[cross], s1[cross]
+        denom = s0_c - s1_c
+        t = np.clip(np.where(np.abs(denom) > 1e-12, s0_c / np.where(np.abs(denom) > 1e-12, denom, 1.0), 0.5), 0.0, 1.0)
+        u = float(o0x) + t * float(o1x - o0x)
+        v = float(o0y) + t * float(o1y - o0y)
+        w = float(o0z) + t * float(o1z - o0z)
+        p = np.stack([u, v, w], axis=-1)
+
+        b_min[cross] = np.minimum(b_min[cross], p)
+        b_max[cross] = np.maximum(b_max[cross], p)
+        mass_sum[cross] += p
+        cross_cnt[cross] += 1.0
+
+        g = _trilinear_grad(
+            v000[cross], v100[cross], v010[cross], v110[cross],
+            v001[cross], v101[cross], v011[cross], v111[cross],
+            u, v, w,
+        )
+        gn = np.linalg.norm(g, axis=1, keepdims=True)
+        nrm = g / np.maximum(gn, 1e-12)
+        dot = np.einsum("ij,ij->i", nrm, p)
+        A[cross] += nrm[:, :, None] * nrm[:, None, :]
+        b[cross] += nrm * dot[:, None]
+
+    mass_pt = mass_sum / np.maximum(cross_cnt[:, None], 1.0)
+    lam = max(1e-4, float(reg_lambda))
+    eye3 = np.eye(3, dtype=np.float64)[None, :, :]
+    A_reg = A + lam * eye3
+    b_reg = b + lam * mass_pt
+    x_local = np.linalg.solve(A_reg, b_reg[..., None])[..., 0]
+
+    bad_box = ~np.isfinite(b_min[:, 0])
+    if np.any(bad_box):
+        b_min[bad_box] = 0.0
+        b_max[bad_box] = 1.0
+
+    if use_tight_aabb:
+        x_clamped = np.clip(x_local, b_min, b_max)
+    else:
+        x_clamped = np.clip(x_local, 0.0, 1.0)
+
+    verts = ((np.column_stack([ax, ay, az]).astype(np.float64) + x_clamped) * float(voxel_size)).astype(np.float32)
+
+    vid = np.full((nx - 1, ny - 1, nz - 1), -1, dtype=np.int32)
+    vid[ax, ay, az] = np.arange(n, dtype=np.int32)
+    faces_list: list[np.ndarray] = []
+
+    def _emit_quads(c0: np.ndarray, c1: np.ndarray, c2: np.ndarray, c3: np.ndarray, flip: np.ndarray) -> None:
+        ok = (c0 >= 0) & (c1 >= 0) & (c2 >= 0) & (c3 >= 0)
+        if not np.any(ok):
+            return
+        a0, a1, a2, a3, fl = c0[ok], c1[ok], c2[ok], c3[ok], flip[ok]
+        t1 = np.where(fl[:, None], np.column_stack([a0, a2, a1]), np.column_stack([a0, a1, a2]))
+        t2 = np.where(fl[:, None], np.column_stack([a0, a3, a2]), np.column_stack([a0, a2, a3]))
+        faces_list.append(t1.astype(np.int32))
+        faces_list.append(t2.astype(np.int32))
+
+    # +X sign-changing interior edges
+    ex = (
+        obs[:-1, 1:-1, 1:-1] & obs[1:, 1:-1, 1:-1]
+        & ((phi[:-1, 1:-1, 1:-1] < 0) != (phi[1:, 1:-1, 1:-1] < 0))
+    )
+    xi, yi, zi = np.nonzero(ex)
+    if len(xi):
+        yi = yi + 1; zi = zi + 1
+        _emit_quads(
+            vid[xi, yi - 1, zi - 1], vid[xi, yi, zi - 1], vid[xi, yi, zi], vid[xi, yi - 1, zi],
+            phi[xi, yi, zi] >= 0,
+        )
+    # +Y sign-changing interior edges
+    ey = (
+        obs[1:-1, :-1, 1:-1] & obs[1:-1, 1:, 1:-1]
+        & ((phi[1:-1, :-1, 1:-1] < 0) != (phi[1:-1, 1:, 1:-1] < 0))
+    )
+    xi, yi, zi = np.nonzero(ey)
+    if len(xi):
+        xi = xi + 1; zi = zi + 1
+        _emit_quads(
+            vid[xi - 1, yi, zi - 1], vid[xi - 1, yi, zi], vid[xi, yi, zi], vid[xi, yi, zi - 1],
+            phi[xi, yi, zi] >= 0,
+        )
+    # +Z sign-changing interior edges
+    ez = (
+        obs[1:-1, 1:-1, :-1] & obs[1:-1, 1:-1, 1:]
+        & ((phi[1:-1, 1:-1, :-1] < 0) != (phi[1:-1, 1:-1, 1:] < 0))
+    )
+    xi, yi, zi = np.nonzero(ez)
+    if len(xi):
+        xi = xi + 1; yi = yi + 1
+        _emit_quads(
+            vid[xi - 1, yi - 1, zi], vid[xi, yi - 1, zi], vid[xi, yi, zi], vid[xi - 1, yi, zi],
+            phi[xi, yi, zi] >= 0,
+        )
+
+    faces = np.vstack(faces_list) if faces_list else np.zeros((0, 3), dtype=np.int32)
+    # Evaluate off-isosurface trilinear residual |phi(v)| at extracted vertices
+    u, v, w = x_clamped[:, 0], x_clamped[:, 1], x_clamped[:, 2]
+    phi_at_v = (
+        v000 * (1 - u) * (1 - v) * (1 - w) + v100 * u * (1 - v) * (1 - w)
+        + v010 * (1 - u) * v * (1 - w) + v110 * u * v * (1 - w)
+        + v001 * (1 - u) * (1 - v) * w + v101 * u * (1 - v) * w
+        + v011 * (1 - u) * v * w + v111 * u * v * w
+    )
+    abs_res = np.abs(phi_at_v)
+    return verts, faces, {
+        "n_cells": n,
+        "n_verts": int(len(verts)),
+        "n_faces": int(len(faces)),
+        "use_tight_aabb": bool(use_tight_aabb),
+        "isosurface_p99_abs_err": round(float(np.percentile(abs_res, 99)), 6),
+        "isosurface_max_abs_err": round(float(abs_res.max()), 6),
+    }

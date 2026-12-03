@@ -32,7 +32,7 @@ from sculpt_backend import UniversalManifoldSculptor, export_sculpted_glb
 
 @dataclass
 class GateThresholds:
-    """Hard quantitative acceptance criteria for closed-loop accept / rollback."""
+    """Hard quantitative acceptance criteria & anchor-bounded Pareto limits for closed-loop accept/rollback."""
     min_separability: float = 0.99
     max_false_concavities: int = 0
     max_mujoco_failed_parts: int = 0
@@ -40,6 +40,14 @@ class GateThresholds:
     min_improvement_delta: float = 0.01
     plateau_patience: int = 2
     require_watertight: bool = False
+    # Anchor-bounded transitive Pareto tolerances (prevents AUD-07 unbounded multi-step epsilon drift)
+    enforce_anchor_bounds: bool = True
+    step_dinov2_tol: float = 0.0025
+    step_lpips_tol: float = 0.0025
+    step_lidar_cm_tol: float = 1.0
+    max_cum_dinov2_drop: float = 0.006
+    max_cum_lpips_rise: float = 0.006
+    max_cum_lidar_cm_drift: float = 2.0
 
 
 @dataclass
@@ -68,22 +76,166 @@ class RoundMetrics:
         }
 
 
+class EventSourcedGovernanceLog:
+    """Append-only Tardigrade-style event log (`state = f(log)`) with monotonic time & SHA-256 replay."""
+
+    def __init__(self, path: Path | str | None = None) -> None:
+        self.path = Path(path) if path is not None else None
+        self.events: list[dict[str, Any]] = []
+        self._last_elapsed_s: float = 0.0
+
+    def append(self, event_type: str, payload: dict[str, Any], *, elapsed_s: float | None = None) -> dict[str, Any]:
+        # Strictly monotonic elapsed_s (fixes AUD-08 backwards-time transitions)
+        eff_t = self._last_elapsed_s if elapsed_s is None else max(self._last_elapsed_s, float(elapsed_s))
+        self._last_elapsed_s = eff_t
+        ev = {
+            "seq": len(self.events),
+            "type": str(event_type),
+            "elapsed_s": round(eff_t, 4),
+            "payload": payload,
+        }
+        self.events.append(ev)
+        if self.path is not None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self.path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(ev, sort_keys=True, default=str) + "\n")
+        return ev
+
+    @classmethod
+    def load_jsonl(cls, path: Path | str) -> "EventSourcedGovernanceLog":
+        p = Path(path)
+        log = cls(path=None)
+        if p.is_file():
+            for line in p.read_text(encoding="utf-8").splitlines():
+                ln = line.strip()
+                if not ln:
+                    continue
+                ev = json.loads(ln)
+                log.events.append(ev)
+                log._last_elapsed_s = max(log._last_elapsed_s, float(ev.get("elapsed_s", 0.0)))
+        return log
+
+    def replay(self) -> dict[str, Any]:
+        return replay_governance_log(self.events)
+
+
+def replay_governance_log(events: list[dict[str, Any]]) -> dict[str, Any]:
+    """Pure deterministic fold `state = f(log)` producing canonical governance state + SHA-256 digest."""
+    state: dict[str, Any] = {
+        "eventCount": 0,
+        "status": "running",
+        "gateEvalCount": 0,
+        "acceptedCount": 0,
+        "rollbackCount": 0,
+        "bestRoundIdx": None,
+        "bestQualityScore": None,
+        "anchorQualityScore": None,
+        "cumCostUsd": 0.0,
+        "cumInputTokens": 0,
+        "cumOutputTokens": 0,
+        "cumCacheReadTokens": 0,
+        "elapsedS": 0.0,
+        "invariantsOk": True,
+        "invariantViolations": [],
+    }
+    prev_t = 0.0
+    for ev in events:
+        state["eventCount"] += 1
+        etype = str(ev.get("type", ""))
+        et = float(ev.get("elapsed_s", prev_t))
+        if et < prev_t - 1e-6:
+            state["invariantsOk"] = False
+            state["invariantViolations"].append(f"non_monotonic_elapsed_s:{prev_t}->{et}")
+        prev_t = max(prev_t, et)
+        state["elapsedS"] = round(prev_t, 4)
+        p = ev.get("payload") or {}
+
+        if etype == "CandidateEvaluated":
+            state["gateEvalCount"] += 1
+        elif etype == "CandidateAccepted":
+            state["acceptedCount"] += 1
+            r_idx = p.get("roundIdx")
+            q = p.get("qualityScore")
+            if not p.get("hardOk", True):
+                state["invariantsOk"] = False
+                state["invariantViolations"].append(f"accepted_hard_gate_failure:round_{r_idx}")
+            state["bestRoundIdx"] = r_idx
+            state["bestQualityScore"] = q
+            if state["anchorQualityScore"] is None:
+                state["anchorQualityScore"] = q
+        elif etype == "CandidateRolledBack":
+            state["rollbackCount"] += 1
+        elif etype == "TurnMetered":
+            state["cumCostUsd"] = round(state["cumCostUsd"] + float(p.get("cost_usd", 0.0)), 6)
+            state["cumInputTokens"] += int(p.get("input_tokens", 0))
+            state["cumOutputTokens"] += int(p.get("output_tokens", 0))
+            state["cumCacheReadTokens"] += int(p.get("cache_read_tokens", 0))
+        elif etype == "RunFinished":
+            state["status"] = str(p.get("status", "finished"))
+
+    canonical = json.dumps(state, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    state["replayDigest"] = hashlib.sha256(canonical).hexdigest()[:16]
+    return state
+
+
 class ClosedLoopController:
-    """Accept / rollback + plateau early-stopping state machine for generational sculpting.
+    """Accept / rollback + anchor-bounded Pareto + Tardigrade event-sourced state machine.
 
     Guarantees monotonic verified progression: a candidate generation is ONLY
     promoted to `best` if it clears every hard physics/clearance/separability
-    invariant AND does not regress under quantitative or debiased pairwise QA.
+    invariant, respects both per-step and cumulative anchor non-regression bounds,
+    and does not regress under quantitative or debiased pairwise QA.
     """
 
-    def __init__(self, thresholds: GateThresholds | None = None) -> None:
+    def __init__(
+        self,
+        thresholds: GateThresholds | None = None,
+        *,
+        event_log_path: Path | str | None = None,
+    ) -> None:
         self.thresholds = thresholds or GateThresholds()
         self.best_metrics: RoundMetrics | None = None
+        self.anchor_metrics: RoundMetrics | None = None
         self.best_artifact: Any = None
         self.history: list[dict[str, Any]] = []
         self.stagnant_rounds: int = 0
         self.stopped_early: bool = False
         self.stop_reason: str = ""
+        self._t0 = time.perf_counter()
+        self.event_log = EventSourcedGovernanceLog(path=event_log_path)
+        self.event_log.append("RunStarted", {"minImprovementDelta": self.thresholds.min_improvement_delta}, elapsed_s=0.0)
+
+    def _check_anchor_pareto(self, metrics: RoundMetrics) -> list[str]:
+        """Enforce both per-step noise margins and cumulative non-regression against promotion anchor (AUD-07 fix)."""
+        if not self.thresholds.enforce_anchor_bounds or self.best_metrics is None or self.anchor_metrics is None:
+            return []
+        th = self.thresholds
+        cand_x = metrics.extra or {}
+        best_x = self.best_metrics.extra or {}
+        anch_x = self.anchor_metrics.extra or {}
+        errs: list[str] = []
+
+        if "dinov2_sim" in cand_x:
+            c_v = float(cand_x["dinov2_sim"])
+            if "dinov2_sim" in best_x and c_v < float(best_x["dinov2_sim"]) - th.step_dinov2_tol:
+                errs.append(f"step dinov2_sim drop {c_v:.4f} < {float(best_x['dinov2_sim']) - th.step_dinov2_tol:.4f}")
+            if "dinov2_sim" in anch_x and c_v < float(anch_x["dinov2_sim"]) - th.max_cum_dinov2_drop:
+                errs.append(f"cumulative anchor dinov2_sim drop {c_v:.4f} < {float(anch_x['dinov2_sim']) - th.max_cum_dinov2_drop:.4f}")
+
+        if "lpips" in cand_x:
+            c_v = float(cand_x["lpips"])
+            if "lpips" in best_x and c_v > float(best_x["lpips"]) + th.step_lpips_tol:
+                errs.append(f"step lpips rise {c_v:.4f} > {float(best_x['lpips']) + th.step_lpips_tol:.4f}")
+            if "lpips" in anch_x and c_v > float(anch_x["lpips"]) + th.max_cum_lpips_rise:
+                errs.append(f"cumulative anchor lpips rise {c_v:.4f} > {float(anch_x['lpips']) + th.max_cum_lpips_rise:.4f}")
+
+        if "lidar_p50_cm" in cand_x:
+            c_v = float(cand_x["lidar_p50_cm"])
+            if "lidar_p50_cm" in best_x and c_v > float(best_x["lidar_p50_cm"]) + th.step_lidar_cm_tol:
+                errs.append(f"step lidar_p50_cm drift {c_v:.2f} > {float(best_x['lidar_p50_cm']) + th.step_lidar_cm_tol:.2f}")
+            if "lidar_p50_cm" in anch_x and c_v > float(anch_x["lidar_p50_cm"]) + th.max_cum_lidar_cm_drift:
+                errs.append(f"cumulative anchor lidar_p50_cm drift {c_v:.2f} > {float(anch_x['lidar_p50_cm']) + th.max_cum_lidar_cm_drift:.2f}")
+        return errs
 
     def evaluate_candidate(
         self,
@@ -106,10 +258,12 @@ class ClosedLoopController:
             reasons.append("mesh is not watertight")
 
         hard_ok = len(reasons) == 0
+        if hard_ok:
+            reasons.extend(self._check_anchor_pareto(metrics))
 
         # Optional debiased pairwise judge (e.g. bison_gate.evaluate_pairwise_debiased)
         pairwise_result = None
-        if hard_ok and self.best_artifact is not None and pairwise_fn is not None:
+        if len(reasons) == 0 and self.best_artifact is not None and pairwise_fn is not None:
             pairwise_result = pairwise_fn(self.best_artifact, artifact)
             winner = pairwise_result.get("winner")
             metrics.pairwise_winner = winner
@@ -132,14 +286,38 @@ class ClosedLoopController:
                         f"improvement delta {delta:+.4f} < min_improvement_delta {th.min_improvement_delta:.4f} (plateau)"
                     )
 
+        elapsed_now = time.perf_counter() - self._t0
+        self.event_log.append(
+            "CandidateEvaluated",
+            {"roundIdx": metrics.round_idx, "qualityScore": round(float(metrics.quality_score), 5), "hardOk": hard_ok},
+            elapsed_s=elapsed_now,
+        )
+
         if accepted:
             self.best_metrics = metrics
+            if self.anchor_metrics is None:
+                self.anchor_metrics = metrics
             self.best_artifact = artifact
             self.stagnant_rounds = 0
             action = "ACCEPT"
+            self.event_log.append(
+                "CandidateAccepted",
+                {
+                    "roundIdx": metrics.round_idx,
+                    "qualityScore": round(float(metrics.quality_score), 5),
+                    "delta": round(delta, 5),
+                    "hardOk": hard_ok,
+                },
+                elapsed_s=elapsed_now,
+            )
         else:
             self.stagnant_rounds += 1
             action = "ROLLBACK"
+            self.event_log.append(
+                "CandidateRolledBack",
+                {"roundIdx": metrics.round_idx, "reasons": list(reasons)},
+                elapsed_s=elapsed_now,
+            )
 
         if self.stagnant_rounds >= th.plateau_patience:
             self.stopped_early = True
@@ -158,6 +336,29 @@ class ClosedLoopController:
         }
         self.history.append(decision)
         return decision
+
+    def record_turn_cost(
+        self,
+        *,
+        cost_usd: float = 0.0,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cache_read_tokens: int = 0,
+    ) -> dict[str, Any]:
+        return self.event_log.append(
+            "TurnMetered",
+            {
+                "cost_usd": float(cost_usd),
+                "input_tokens": int(input_tokens),
+                "output_tokens": int(output_tokens),
+                "cache_read_tokens": int(cache_read_tokens),
+            },
+            elapsed_s=time.perf_counter() - self._t0,
+        )
+
+    def finish(self, status: str = "completed") -> dict[str, Any]:
+        self.event_log.append("RunFinished", {"status": str(status)}, elapsed_s=time.perf_counter() - self._t0)
+        return self.event_log.replay()
 
 
 def compute_stage_cache_key(payload: dict[str, Any]) -> str:
@@ -273,7 +474,10 @@ def run_offline_dag(
         except Exception as exc:
             physics_summary = {"ran": False, "error": str(exc), "failedParts": 0}
 
-    ctrl = ClosedLoopController()
+    events_path = out / "governance_events.jsonl"
+    if events_path.exists():
+        events_path.unlink()
+    ctrl = ClosedLoopController(event_log_path=events_path)
     metrics = RoundMetrics(
         round_idx=1,
         quality_score=1.0 if sculpt_rep.operations_skipped == 0 else 0.5,
@@ -284,6 +488,7 @@ def run_offline_dag(
         is_watertight=sculpt_rep.is_watertight,
     )
     decision = ctrl.evaluate_candidate(metrics, artifact=str(out_glb))
+    replay_state = ctrl.finish(status="passed" if decision["accepted"] else "rejected")
 
     certificate = {
         "pipelineVersion": "coevolution-v4-unified",
@@ -302,6 +507,8 @@ def run_offline_dag(
         "nbvCount": len(nbv_views),
         "physics": physics_summary,
         "gateDecision": decision,
+        "eventLogPath": str(events_path),
+        "eventLogReplay": replay_state,
         "passed": bool(decision["accepted"]),
     }
     (out / "certificate.json").write_text(json.dumps(certificate, indent=2))
