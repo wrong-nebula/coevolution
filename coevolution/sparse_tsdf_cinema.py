@@ -63,6 +63,9 @@ from splat_to_marso import (  # noqa: E402
 AO_RAYS = 16
 AO_DISTANCE_M = 10.0
 AO_MAX_SIZE = 2048
+# A hero-mesh face further from the high poly than this share of the solidify thickness is the
+# solidify's inner wall or rim: no camera saw it, and its texels are scaled by back_texel_scale.
+UV_BACK_DIST_FRAC = 0.3
 
 # ---------------------------------------------------------------------------
 # C++17 Sparse 8x8x8 Block-Hashed TSDF + Bilateral Normal Filter + 4K UV Baker
@@ -1675,24 +1678,76 @@ else:
 
 bpy.ops.object.shade_smooth()
 
-# High-efficiency UV unwrap: smart_project (zero-margin during project -> pack via xatlas / clean shelf)
-# Using smart_project with angle_limit=66 deg & margin=0.0005 keeps ~55-68% UV coverage (never 0.4%!)
-bpy.ops.object.mode_set(mode="EDIT")
-bpy.ops.mesh.select_all(action="SELECT")
-bpy.ops.uv.smart_project(angle_limit=math.radians(66.0), island_margin=0.001, area_weight=0.0, correct_aspect=True)
-bpy.ops.object.mode_set(mode="OBJECT")
+# UV atlas: xatlas charts, packed tightly, with the facade (faces on the high poly) at full texel
+# density and the solidify's inner wall and rims (faces further than uv_back_dist_m from it) at
+# uv_back_scale of it. xatlas runs in the host Python (uv_atlas_pack.py); without it, or if it
+# fails, Blender's smart_project (which fills about a fifth of the atlas, at one density).
+uv_method = "smart_project_66"
+uv_stats = {}
+polys = lp.data.polygons
+loop_total = np.empty(len(polys), dtype=np.int32)
+polys.foreach_get("loop_total", loop_total)
+if cfg.get("uv_python") and len(polys) and (loop_total == 3).all():
+    import os, subprocess, tempfile
+    try:
+        t_uv = time.perf_counter()
+        loop_start = np.empty(len(polys), dtype=np.int32)
+        polys.foreach_get("loop_start", loop_start)
+        loop_vert = np.empty(len(lp.data.loops), dtype=np.int32)
+        lp.data.loops.foreach_get("vertex_index", loop_vert)
+        corner_loops = loop_start[:, None] + np.arange(3)[None, :]
+        tri = loop_vert[corner_loops]
+        co = np.empty(3 * len(lp.data.vertices), dtype=np.float64)
+        lp.data.vertices.foreach_get("co", co)
+        co = co.reshape(-1, 3)
+        texel_scale = np.ones(len(polys))
+        back_dist = float(cfg.get("uv_back_dist_m", 0.0))
+        if back_dist > 0.0 and float(cfg["solidify_m"]) > 0.0:
+            for i, c in enumerate(co[tri].mean(axis=1)):
+                loc, _n, _i, dist = hp_bvh.find_nearest(Vector(c))
+                if loc is None or dist >= back_dist:
+                    texel_scale[i] = float(cfg["uv_back_scale"])
+        td_uv = tempfile.mkdtemp(prefix="coevo_uv_")
+        uv_in, uv_out = os.path.join(td_uv, "in.npz"), os.path.join(td_uv, "out.npz")
+        np.savez(uv_in, verts=co, faces=tri, texel_scale=texel_scale,
+                 resolution=int(cfg["atlas_size"]), padding=int(cfg["uv_padding_px"]))
+        env = {k: v for k, v in os.environ.items() if k not in ("PYTHONHOME", "PYTHONPATH")}
+        proc_uv = subprocess.run([cfg["uv_python"], cfg["uv_script"], uv_in, uv_out],
+                                 capture_output=True, text=True, timeout=1800, env=env)
+        if proc_uv.returncode == 0:
+            with np.load(uv_out) as res_uv:
+                corner_uv = res_uv["corner_uv"].astype(np.float32)
+                uv_stats = json.loads(str(res_uv["stats"]))
+            uv_l = lp.data.uv_layers.active or lp.data.uv_layers.new(name="UVMap")
+            loop_uv = np.zeros((len(lp.data.loops), 2), dtype=np.float32)
+            loop_uv[corner_loops] = corner_uv
+            uv_l.data.foreach_set("uv", loop_uv.reshape(-1))
+            lp.data.update()
+            uv_method = "xatlas_density_weighted"
+            uv_stats["back_faces_pct"] = round(100.0 * float((texel_scale < 1.0).mean()), 2)
+            uv_stats["total_sec"] = round(time.perf_counter() - t_uv, 2)
+        else:
+            uv_stats = {"xatlas_error": (proc_uv.stderr or proc_uv.stdout)[-600:]}
+    except Exception as exc:
+        uv_stats = {"xatlas_error": repr(exc)[-600:]}
 
-# Normalize UV bounds strictly into [0.004, 0.996] (no headless pack_islands collapse!)
-uv_l = lp.data.uv_layers.active
-if uv_l is not None and len(uv_l.data) > 0:
-    us = [d.uv.x for d in uv_l.data]
-    vs = [d.uv.y for d in uv_l.data]
-    u0, u1 = min(us), max(us)
-    v0, v1 = min(vs), max(vs)
-    span_uv = max(u1 - u0, v1 - v0, 1e-6)
-    for d in uv_l.data:
-        d.uv.x = 0.004 + (d.uv.x - u0) / span_uv * 0.992
-        d.uv.y = 0.004 + (d.uv.y - v0) / span_uv * 0.992
+if uv_method != "xatlas_density_weighted":
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_all(action="SELECT")
+    bpy.ops.uv.smart_project(angle_limit=math.radians(66.0), island_margin=0.001, area_weight=0.0, correct_aspect=True)
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    # Normalize UV bounds strictly into [0.004, 0.996] (no headless pack_islands collapse!)
+    uv_l = lp.data.uv_layers.active
+    if uv_l is not None and len(uv_l.data) > 0:
+        us = [d.uv.x for d in uv_l.data]
+        vs = [d.uv.y for d in uv_l.data]
+        u0, u1 = min(us), max(us)
+        v0, v1 = min(vs), max(vs)
+        span_uv = max(u1 - u0, v1 - v0, 1e-6)
+        for d in uv_l.data:
+            d.uv.x = 0.004 + (d.uv.x - u0) / span_uv * 0.992
+            d.uv.y = 0.004 + (d.uv.y - v0) / span_uv * 0.992
 
 # Export per-loop UV-split mesh + world offset directly for C++17 4K multi-view soft-max projection!
 uv_layer = lp.data.uv_layers.active
@@ -1790,6 +1845,7 @@ print(json.dumps({
     "prep_and_bake_sec": round(time.perf_counter() - t0, 2),
     "cycles_normal_bake_sec": normal_bake_sec,
     "cycles_ao_bake_sec": ao_bake_sec,
+    "uv_unwrap": {"method": uv_method, **uv_stats},
 }))
 '''
 
@@ -2527,6 +2583,8 @@ def run_sparse_tsdf_cinema(
     normal_baker: str = "cycles",
     normal_supersample: int = 2,
     ao_baker: str = "auto",
+    uv_packer: str = "xatlas",
+    back_texel_scale: float = 0.25,
 ) -> dict[str, Any]:
     """End-to-end $0 Cinema-Grade 2DGS -> 10-12 cm Sparse TSDF -> 4K PBR GLB & Cycles Showcase.
 
@@ -2538,6 +2596,10 @@ def run_sparse_tsdf_cinema(
     `ao_baker` is "jolteon" (the low poly's AO ray traced on Jolteon's BVH, `atlas_ao_bake.py`:
     16 stratified rays per texel, 10 m reach, as Cycles' AO bake), "cycles" (Blender's AO bake),
     or "auto" (the default): Jolteon when a checkout and cargo are there, else Cycles.
+
+    `uv_packer` is "xatlas" (`uv_atlas_pack.py`: tightly packed charts, the facade at full texel
+    density and the solidify's inner wall and rims at `back_texel_scale` of it; Blender's
+    smart_project if xatlas fails) or "smart_project" (Blender's, one density, loosely packed).
     """
     import xatlas
 
@@ -2545,6 +2607,10 @@ def run_sparse_tsdf_cinema(
         raise ValueError(f"Unknown normal_baker {normal_baker!r}")
     if ao_baker not in ("auto", "jolteon", "cycles"):
         raise ValueError(f"Unknown ao_baker {ao_baker!r}")
+    if uv_packer not in ("xatlas", "smart_project"):
+        raise ValueError(f"Unknown uv_packer {uv_packer!r}")
+    if not 0.0 < float(back_texel_scale) <= 1.0:
+        raise ValueError("back_texel_scale must be in (0, 1]")
     if ao_baker != "cycles":
         from cage_ray_bake import jolteon_available
 
@@ -2651,7 +2717,7 @@ def run_sparse_tsdf_cinema(
     hp_obj = out_p / f"{asset_name}_highpoly_{int(round(voxel_size * 100))}cm.obj"
     save_mesh_obj(verts_hp, faces_hp, hp_obj)
 
-    # Step 4: Single-pass Blender decimate + inward-only SOLIDIFY + contiguous 66-deg UV + vis-weighted pack + 4K Normal/AO bake!
+    # Step 4: Single-pass Blender decimate + inward-only SOLIDIFY + density-weighted xatlas UV atlas + 4K Normal/AO bake!
     uv_mesh_npz = out_p / "_uv_mesh.npz"
     baked_blend = out_p / "_baked.blend"
     normal_geom_png = out_p / f"{asset_name}_normal_geom_4k.png"
@@ -2675,6 +2741,11 @@ def run_sparse_tsdf_cinema(
             "ao_samples": AO_RAYS,
             "ao_size": min(int(atlas_size), AO_MAX_SIZE),
             "skip_ao_bake": ao_baker == "jolteon",
+            "uv_python": sys.executable if uv_packer == "xatlas" else "",
+            "uv_script": str((_COEVO_DIR / "uv_atlas_pack.py").resolve()),
+            "uv_back_scale": float(back_texel_scale),
+            "uv_back_dist_m": UV_BACK_DIST_FRAC * float(solidify_m),
+            "uv_padding_px": max(2, int(atlas_size) // 512),
             "cage_extrusion_m": cage_extrusion_m,
             "max_ray_dist_m": max_ray_dist_m,
             "skip_normal_bake": normal_baker == "cage",
@@ -2808,7 +2879,7 @@ def run_sparse_tsdf_cinema(
         "sparse_tsdf": tsdf_stats,
         "clean_shell": clean_shell_stats,
         "hero_prep": prep_info,
-        "uv_unwrap": {"method": "smart_project_66_vis_weighted", "uv_verts": int(len(v_uv_local)), "uv_faces": int(len(indices)), "degenerate_uv_faces": degen_uvs},
+        "uv_unwrap": {**prep_info.get("uv_unwrap", {"method": "smart_project_66"}), "uv_verts": int(len(v_uv_local)), "uv_faces": int(len(indices)), "degenerate_uv_faces": degen_uvs},
         "albedo_4k": albedo_stats,
         "normal_ao_4k": bake_info,
         "pbr_synth_4k": pbr_synth,
