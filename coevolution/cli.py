@@ -479,6 +479,8 @@ def cmd_cinema_mesh(args: argparse.Namespace) -> int:
         normal_baker=args.normal_baker,
         normal_supersample=int(args.normal_supersample),
         ao_baker=args.ao_baker,
+        uv_packer=args.uv_packer.replace("-", "_"),
+        back_texel_scale=float(args.back_texel_scale),
     )
     print(json.dumps(report, indent=2, default=str))
     return 0
@@ -820,6 +822,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--qef-reg", type=float, default=0.05, help="Tikhonov regularization weight for Hermite QEF Dual Contouring (default: 0.05)")
     s.add_argument("--normal-baker", choices=("cycles", "cage"), default="cycles", help="High-to-low geometric normal bake: Blender Cycles (default) or the prototype cage-ray atlas baker on Jolteon's BVH")
     s.add_argument("--normal-supersample", type=int, default=2, help="--normal-baker cage: samples per texel side (default 2 = 4 samples per texel)")
+    s.add_argument("--uv-packer", choices=("xatlas", "smart-project"), default="xatlas", help="Hero UV atlas: xatlas charts packed tightly with the facade at full texel density (default), or Blender's smart UV project (one density, loosely packed)")
+    s.add_argument("--back-texel-scale", type=float, default=0.25, help="--uv-packer xatlas: texel density of the solidify's inner wall and rims relative to the facade (default 0.25)")
     s.add_argument("--ao-baker", choices=("auto", "jolteon", "cycles"), default="auto", help="Ambient occlusion bake of the hero mesh: ray traced on Jolteon's BVH, or Blender Cycles; auto (default) = Jolteon when a checkout and cargo are there, else Cycles")
     s.set_defaults(func=cmd_cinema_mesh)
 
