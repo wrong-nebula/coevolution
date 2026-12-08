@@ -58,6 +58,12 @@ from splat_to_marso import (  # noqa: E402
     render_2dgs_rgb_depth_cpu,
 )
 
+# Ambient occlusion of the hero mesh (either baker): rays per texel, reach (Cycles' default AO
+# distance), and the largest map side.
+AO_RAYS = 16
+AO_DISTANCE_M = 10.0
+AO_MAX_SIZE = 2048
+
 # ---------------------------------------------------------------------------
 # C++17 Sparse 8x8x8 Block-Hashed TSDF + Bilateral Normal Filter + 4K UV Baker
 # ---------------------------------------------------------------------------
@@ -1733,28 +1739,37 @@ scene.render.bake.max_ray_distance = float(cfg["max_ray_dist_m"])
 scene.render.bake.margin = 16
 scene.render.bake.margin_type = "EXTEND"
 scene.render.bake.normal_space = "TANGENT"
-bpy.ops.object.bake(type="NORMAL")
-img_nrm.filepath_raw = cfg["normal_geom_png"]
-img_nrm.file_format = "PNG"
-img_nrm.save()
+# With normal_baker="cage" the geometric normal map is baked outside Blender (cage_atlas_bake.py)
+# from the buffers saved below, and this Cycles pass is left out.
+t_nrm = time.perf_counter()
+if not cfg.get("skip_normal_bake"):
+    bpy.ops.object.bake(type="NORMAL")
+    img_nrm.filepath_raw = cfg["normal_geom_png"]
+    img_nrm.file_format = "PNG"
+    img_nrm.save()
+normal_bake_sec = round(time.perf_counter() - t_nrm, 2)
 
-# Deselect Hero_HighPoly BEFORE baking AO onto Hero_LowPoly!
-hp.select_set(False)
+# The AO of the low poly alone: the high poly leaves the scene first (deselected, it would still
+# occlude, and where it pokes through the low poly it darkens and speckles the map). With
+# ao_baker="jolteon" the AO is ray traced outside Blender (atlas_ao_bake.py) and this pass is left out.
+bpy.data.objects.remove(hp, do_unlink=True)
 lp.select_set(True)
 bpy.context.view_layer.objects.active = lp
-ao_sz = min(S, 2048)
-img_ao = bpy.data.images.new("Bake_AO_2K", width=ao_sz, height=ao_sz, alpha=False)
-img_ao.colorspace_settings.name = "Non-Color"
-tex_node.image = img_ao
-nodes.active = tex_node
-scene.cycles.samples = int(cfg["ao_samples"])
-scene.render.bake.use_selected_to_active = False
-bpy.ops.object.bake(type="AO")
-img_ao.filepath_raw = cfg["ao_png"]
-img_ao.file_format = "PNG"
-img_ao.save()
+t_ao = time.perf_counter()
+if not cfg.get("skip_ao_bake"):
+    ao_sz = int(cfg["ao_size"])
+    img_ao = bpy.data.images.new("Bake_AO_2K", width=ao_sz, height=ao_sz, alpha=False)
+    img_ao.colorspace_settings.name = "Non-Color"
+    tex_node.image = img_ao
+    nodes.active = tex_node
+    scene.cycles.samples = int(cfg["ao_samples"])
+    scene.render.bake.use_selected_to_active = False
+    bpy.ops.object.bake(type="AO")
+    img_ao.filepath_raw = cfg["ao_png"]
+    img_ao.file_format = "PNG"
+    img_ao.save()
+ao_bake_sec = round(time.perf_counter() - t_ao, 2)
 
-bpy.data.objects.remove(hp, do_unlink=True)
 np.savez(
     cfg["uv_mesh_npz"],
     verts_local=v_arr,
@@ -1773,6 +1788,8 @@ print(json.dumps({
     "world_offset": [round(float(offset.x), 4), round(float(offset.y), 4), round(float(offset.z), 4)],
     "dims_m": [round(float(lp.dimensions.x), 2), round(float(lp.dimensions.y), 2), round(float(lp.dimensions.z), 2)],
     "prep_and_bake_sec": round(time.perf_counter() - t0, 2),
+    "cycles_normal_bake_sec": normal_bake_sec,
+    "cycles_ao_bake_sec": ao_bake_sec,
 }))
 '''
 
@@ -2507,9 +2524,44 @@ def run_sparse_tsdf_cinema(
     wing_max_len_m: float = 40.0,
     use_qef: bool = False,
     qef_reg: float = 0.05,
+    normal_baker: str = "cycles",
+    normal_supersample: int = 2,
+    ao_baker: str = "auto",
 ) -> dict[str, Any]:
-    """End-to-end $0 Cinema-Grade 2DGS -> 10-12 cm Sparse TSDF -> 4K PBR GLB & Cycles Showcase."""
+    """End-to-end $0 Cinema-Grade 2DGS -> 10-12 cm Sparse TSDF -> 4K PBR GLB & Cycles Showcase.
+
+    `normal_baker` is "cycles" (Blender's selected-to-active bake, the default) or "cage": the
+    prototype cage-ray atlas baker (`cage_atlas_bake.py`) with `normal_supersample`^2 samples per
+    texel and the same cage extrusion and ray reach as the Cycles bake. It needs a native ray
+    engine (Jolteon's BVH, or embreex).
+
+    `ao_baker` is "jolteon" (the low poly's AO ray traced on Jolteon's BVH, `atlas_ao_bake.py`:
+    16 stratified rays per texel, 10 m reach, as Cycles' AO bake), "cycles" (Blender's AO bake),
+    or "auto" (the default): Jolteon when a checkout and cargo are there, else Cycles.
+    """
     import xatlas
+
+    if normal_baker not in ("cycles", "cage"):
+        raise ValueError(f"Unknown normal_baker {normal_baker!r}")
+    if ao_baker not in ("auto", "jolteon", "cycles"):
+        raise ValueError(f"Unknown ao_baker {ao_baker!r}")
+    if ao_baker != "cycles":
+        from cage_ray_bake import jolteon_available
+
+        if jolteon_available():
+            ao_baker = "jolteon"
+        elif ao_baker == "jolteon":
+            raise RuntimeError("ao_baker='jolteon' needs a Jolteon checkout beside this repository (or $JOLTEON_SRC) with cargo.")
+        else:
+            ao_baker = "cycles"
+    if normal_baker == "cage":
+        from cage_ray_bake import embree_available, jolteon_available
+
+        if not (jolteon_available() or embree_available()):
+            raise RuntimeError(
+                "normal_baker='cage' needs a native ray engine: a Jolteon checkout beside this repository "
+                "(or $JOLTEON_SRC) with cargo, or `pip install embreex`."
+            )
 
     t_all = time.perf_counter()
     out_p = Path(out_dir)
@@ -2605,6 +2657,9 @@ def run_sparse_tsdf_cinema(
     normal_geom_png = out_p / f"{asset_name}_normal_geom_4k.png"
     ao_png = out_p / f"{asset_name}_ao_4k.png"
 
+    cage_extrusion_m = max(0.25, float(voxel_size) * 2.5)
+    max_ray_dist_m = max(0.80, float(voxel_size) * 7.0)
+
     with tempfile.TemporaryDirectory(prefix="coevo_cinema_") as td:
         td_p = Path(td)
         prep_py = td_p / "prep_bake.py"
@@ -2617,9 +2672,12 @@ def run_sparse_tsdf_cinema(
             "solidify_m": float(solidify_m),
             "atlas_size": int(atlas_size),
             "bake_samples": 4,
-            "ao_samples": 16,
-            "cage_extrusion_m": max(0.25, float(voxel_size) * 2.5),
-            "max_ray_dist_m": max(0.80, float(voxel_size) * 7.0),
+            "ao_samples": AO_RAYS,
+            "ao_size": min(int(atlas_size), AO_MAX_SIZE),
+            "skip_ao_bake": ao_baker == "jolteon",
+            "cage_extrusion_m": cage_extrusion_m,
+            "max_ray_dist_m": max_ray_dist_m,
+            "skip_normal_bake": normal_baker == "cage",
             "normal_geom_png": str(normal_geom_png.resolve()),
             "ao_png": str(ao_png.resolve()),
             "uv_mesh_npz": str(uv_mesh_npz.resolve()),
@@ -2656,7 +2714,38 @@ def run_sparse_tsdf_cinema(
             softmax_beta=7.5,
             margin_px=20,
         )
-        bake_info = {"prep_and_bake_sec": prep_info.get("prep_and_bake_sec", 0.0)}
+        bake_info = {
+            "prep_and_bake_sec": prep_info.get("prep_and_bake_sec", 0.0),
+            "normal_baker": normal_baker,
+            "cycles_normal_bake_sec": prep_info.get("cycles_normal_bake_sec", 0.0),
+            "ao_baker": ao_baker,
+            "cycles_ao_bake_sec": prep_info.get("cycles_ao_bake_sec", 0.0),
+        }
+        if ao_baker == "jolteon":
+            # The hero mesh's own AO, as the Cycles pass bakes it (16 rays, 10 m), on Jolteon.
+            from atlas_ao_bake import bake_ambient_occlusion
+
+            ao_bake = bake_ambient_occlusion(
+                v_uv_world.astype(np.float64), indices, uvs,
+                atlas_size=min(int(atlas_size), AO_MAX_SIZE), rays=AO_RAYS, distance_m=AO_DISTANCE_M, backend="jolteon",
+            )
+            ao_bake.save(ao_png)
+            bake_info["jolteon_ao_bake"] = ao_bake.stats
+        if normal_baker == "cage":
+            # High-to-low geometric normals on the cage-ray baker instead of Cycles: the same cage
+            # (start `cage_extrusion_m` above the hero mesh, reach `max_ray_dist_m`), plus
+            # other-part exclusion, on the buffers Blender just saved.
+            from cage_atlas_bake import bake_highpoly_to_atlas
+
+            cage_bake = bake_highpoly_to_atlas(
+                v_uv_world.astype(np.float64), indices, uvs, verts_hp, faces_hp,
+                atlas_size=int(atlas_size),
+                supersample=max(1, int(normal_supersample)),
+                ray_distance_m=cage_extrusion_m,
+                inward_frac=max(0.0, max_ray_dist_m - cage_extrusion_m) / cage_extrusion_m,
+            )
+            Image.fromarray(cage_bake.normal_map).save(normal_geom_png)
+            bake_info["cage_normal_bake"] = cage_bake.stats
 
         # Step 6: Synthesize 4K Roughness + RNM Micro-Detail 4K Normal Map ($0)
         normal_png = out_p / f"{asset_name}_normal_4k.png"
