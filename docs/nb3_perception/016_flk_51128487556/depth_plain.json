@@ -1,0 +1,14 @@
+{
+ "file": "depth_plain.jpg",
+ "format": "JPEG",
+ "size": [
+  2496,
+  1664
+ ],
+ "cost_usd": 0.0,
+ "seconds": null,
+ "params": [
+  "gemini.google.com app, Images tool, full-size download"
+ ],
+ "source": "gemini-app"
+}

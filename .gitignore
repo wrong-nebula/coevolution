@@ -14,3 +14,7 @@ public/village*/
 runs/
 *.mp4
 *.mov
+# nb3_perception_eval.py caches (regenerated from the kit runs dir)
+docs/nb3_perception/*/photo.png
+docs/nb3_perception/*/gt.npz
+docs/nb3_perception/*/decoded.npz
