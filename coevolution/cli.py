@@ -476,8 +476,49 @@ def cmd_cinema_mesh(args: argparse.Namespace) -> int:
         wing_max_len_m=float(args.wing_max_len_m),
         use_qef=bool(args.qef),
         qef_reg=float(args.qef_reg),
+        normal_baker=args.normal_baker,
+        normal_supersample=int(args.normal_supersample),
+        ao_baker=args.ao_baker,
     )
     print(json.dumps(report, indent=2, default=str))
+    return 0
+
+
+def cmd_hp_bake(args: argparse.Namespace) -> int:
+    sys.path.insert(0, str(COEVO))
+    import numpy as np
+    import trimesh
+    from cage_atlas_bake import bake_highpoly_to_atlas, load_textured_mesh
+
+    lp = trimesh.load(args.lowpoly, force="mesh", process=False)
+    hp = load_textured_mesh(args.highpoly)
+    uv = getattr(lp.visual, "uv", None)
+    if uv is None or len(uv) != len(lp.vertices):
+        print(f"[hp-bake] {args.lowpoly} has no UVs: unwrap it first (e.g. marso-handoff --dry-run, or xatlas)", file=sys.stderr)
+        return 2
+    colors = None if args.no_color else hp["vertex_colors"]
+    textures = None if args.no_textures else hp["textures"]
+    if textures is not None and args.hp_normal_dx:
+        textures.normal_green_down = True
+    result = bake_highpoly_to_atlas(
+        np.asarray(lp.vertices, dtype=np.float64),
+        np.asarray(lp.faces),
+        np.asarray(uv, dtype=np.float64),
+        hp["verts"],
+        hp["faces"],
+        atlas_size=int(args.atlas),
+        supersample=int(args.supersample),
+        hp_vertex_colors=colors,
+        hp_textures=textures,
+        conservative=not args.no_conservative,
+        hp_normals=args.hp_normals,
+        ray_distance_m=float(args.ray_distance_m) if args.ray_distance_m > 0 else None,
+        inward_frac=float(args.inward_frac),
+        exclude_other_parts=not args.no_part_exclusion,
+        backend=args.ray_backend,
+    )
+    written = result.save(args.out_dir, args.prefix)
+    print(json.dumps({"maps": written, **result.stats}, indent=2))
     return 0
 
 
@@ -511,16 +552,36 @@ def cmd_repair_guard(args: argparse.Namespace) -> int:
         hp = trimesh.load(args.highpoly, force="mesh")
         if isinstance(hp, trimesh.Scene):
             hp = trimesh.util.concatenate(list(hp.geometry.values()))
-        bake = two_pass_ray_bake(
-            loaded.vertices,
-            w_res.faces,
-            hp.vertices,
-            hp.faces,
-            short_ray_frac=float(args.short_ray_frac),
-            long_ray_frac=float(args.long_ray_frac),
-            min_normal_dot=float(args.min_normal_dot),
-        )
-        out["two_pass_ray_bake"] = bake.stats
+        if args.baker == "cage":
+            from cage_ray_bake import cage_ray_bake
+
+            # The cage baker votes the winding of each low-poly component against the high
+            # poly, so it gets the faces as loaded, not the whole-mesh flip above.
+            cage = cage_ray_bake(
+                loaded.vertices,
+                loaded.faces,
+                hp.vertices,
+                hp.faces,
+                ray_distance_m=float(args.ray_distance_m) if args.ray_distance_m > 0 else None,
+                exclude_other_parts=not args.no_part_exclusion,
+                backend=args.ray_backend,
+            )
+            out["cage_ray_bake"] = cage.stats
+            if args.out_mesh:
+                fixed = trimesh.Trimesh(vertices=loaded.vertices, faces=cage.lp_faces, process=False)
+                fixed.export(Path(args.out_mesh))
+                out["out_mesh_winding"] = "per_component_vote"
+        else:
+            bake = two_pass_ray_bake(
+                loaded.vertices,
+                w_res.faces,
+                hp.vertices,
+                hp.faces,
+                short_ray_frac=float(args.short_ray_frac),
+                long_ray_frac=float(args.long_ray_frac),
+                min_normal_dot=float(args.min_normal_dot),
+            )
+            out["two_pass_ray_bake"] = bake.stats
     print(json.dumps(out, indent=2))
     return 0
 
@@ -757,7 +818,28 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--wing-max-len-m", type=float, default=40.0, help="Clean architectural max wing length in meters when --complete-planar-facades is enabled (default: 40.0)")
     s.add_argument("--qef", action="store_true", help="Use NVIDIA tight-AABB-clamped Hermite QEF Dual Contouring instead of Surface Nets for sharper 90-deg cornices/reveals")
     s.add_argument("--qef-reg", type=float, default=0.05, help="Tikhonov regularization weight for Hermite QEF Dual Contouring (default: 0.05)")
+    s.add_argument("--normal-baker", choices=("cycles", "cage"), default="cycles", help="High-to-low geometric normal bake: Blender Cycles (default) or the prototype cage-ray atlas baker on Jolteon's BVH")
+    s.add_argument("--normal-supersample", type=int, default=2, help="--normal-baker cage: samples per texel side (default 2 = 4 samples per texel)")
+    s.add_argument("--ao-baker", choices=("auto", "jolteon", "cycles"), default="auto", help="Ambient occlusion bake of the hero mesh: ray traced on Jolteon's BVH, or Blender Cycles; auto (default) = Jolteon when a checkout and cargo are there, else Cycles")
     s.set_defaults(func=cmd_cinema_mesh)
+
+    s = sub.add_parser("hp-bake", help="$0 prototype per-texel high-to-low atlas bake (tangent-space normals, vertex colour, the high poly's texture maps) on the cage-ray baker")
+    s.add_argument("--lowpoly", required=True, help="UV-unwrapped low poly (.glb/.obj); its UVs define the atlas")
+    s.add_argument("--highpoly", required=True, help="High-poly source (.obj/.ply/.glb), in the same frame as the low poly; its vertex colours and texture maps are baked when present")
+    s.add_argument("--out-dir", required=True)
+    s.add_argument("--prefix", default="bake", help="File name prefix of the maps (default: bake)")
+    s.add_argument("--atlas", type=int, default=2048, help="Atlas resolution in texels (default: 2048)")
+    s.add_argument("--supersample", type=int, default=2, help="Samples per texel side (default 2 = 4 samples per texel)")
+    s.add_argument("--hp-normals", choices=("smooth", "face"), default="smooth", help="High-poly shading normals read at the hit (default: smooth)")
+    s.add_argument("--ray-distance-m", type=float, default=0.0, help="Cage distance in metres (default 0 = measured from the low/high deviation)")
+    s.add_argument("--inward-frac", type=float, default=1.0, help="How far below the low poly the ray reaches, as a multiple of the cage distance (default: 1.0)")
+    s.add_argument("--no-part-exclusion", action="store_true", help="Do not start rays past other parts of the low poly")
+    s.add_argument("--no-color", action="store_true", help="Do not bake the high poly's vertex colours")
+    s.add_argument("--no-textures", action="store_true", help="Do not sample the high poly's texture maps (glTF PBR maps, OBJ diffuse map)")
+    s.add_argument("--hp-normal-dx", action="store_true", help="The high poly's normal map has DirectX (-Y) green")
+    s.add_argument("--no-conservative", action="store_true", help="Leave island-border texels without a sample to the fill instead of conservative rasterisation")
+    s.add_argument("--ray-backend", choices=("auto", "jolteon", "embree", "numpy"), default="auto")
+    s.set_defaults(func=cmd_hp_bake)
 
     s = sub.add_parser("repair-guard", help="$0 outward-winding guard and two-pass short/long-ray retopo bake verifier on any mesh")
     s.add_argument("--mesh", required=True, help="Input mesh (.glb/.obj/.ply) to audit/fix winding")
@@ -766,6 +848,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--short-ray-frac", type=float, default=0.015)
     s.add_argument("--long-ray-frac", type=float, default=0.06)
     s.add_argument("--min-normal-dot", type=float, default=0.25)
+    s.add_argument("--baker", choices=("two-pass", "cage"), default="two-pass", help="Bake verifier for --highpoly: 'two-pass' (default) or the prototype cage-ray baker (per-component winding vote, measured ray distance, other-part exclusion)")
+    s.add_argument("--ray-backend", choices=("auto", "jolteon", "embree", "numpy"), default="auto", help="--baker cage: ray engine; 'auto' uses Jolteon's BVH when a local Jolteon checkout and cargo are present, else Embree (optional embreex), else NumPy")
+    s.add_argument("--ray-distance-m", type=float, default=0.0, help="--baker cage: cage ray distance in metres (default 0 = measured from the low/high deviation)")
+    s.add_argument("--no-part-exclusion", action="store_true", help="--baker cage: do not start rays past other parts of the low poly")
     s.set_defaults(func=cmd_repair_guard)
 
     s = sub.add_parser("ipr-audit", help="$0 Joint Image+Program Reward (IPR) critic for procedural builder scripts + renders")
