@@ -1,0 +1,92 @@
+{
+ "016": {
+  "n_px": 352245,
+  "ao": {
+   "ao2_blur0": 0.197,
+   "ao5_blur0": 0.372,
+   "ao10_blur0": 0.424,
+   "ao2_blur4": 0.199,
+   "ao5_blur4": 0.421,
+   "ao10_blur4": 0.479,
+   "ao2_blur12": 0.215,
+   "ao5_blur12": 0.485,
+   "ao10_blur12": 0.534
+  },
+  "albedo": {
+   "ao2_blur0": 0.131,
+   "ao5_blur0": 0.221,
+   "ao10_blur0": 0.195,
+   "ao2_blur4": 0.139,
+   "ao5_blur4": 0.258,
+   "ao10_blur4": 0.22,
+   "ao2_blur12": 0.145,
+   "ao5_blur12": 0.302,
+   "ao10_blur12": 0.233
+  },
+  "photo": {
+   "ao2_blur0": 0.147,
+   "ao5_blur0": 0.26,
+   "ao10_blur0": 0.242,
+   "ao2_blur4": 0.158,
+   "ao5_blur4": 0.306,
+   "ao10_blur4": 0.278,
+   "ao2_blur12": 0.169,
+   "ao5_blur12": 0.364,
+   "ao10_blur12": 0.313
+  }
+ },
+ "017": {
+  "n_px": 457753,
+  "ao": {
+   "ao2_blur0": 0.104,
+   "ao5_blur0": 0.213,
+   "ao10_blur0": 0.26,
+   "ao2_blur4": 0.124,
+   "ao5_blur4": 0.247,
+   "ao10_blur4": 0.313,
+   "ao2_blur12": 0.124,
+   "ao5_blur12": 0.29,
+   "ao10_blur12": 0.395
+  },
+  "shading": {
+   "ao2_blur0": 0.107,
+   "ao5_blur0": 0.21,
+   "ao10_blur0": 0.25,
+   "ao2_blur4": 0.12,
+   "ao5_blur4": 0.231,
+   "ao10_blur4": 0.284,
+   "ao2_blur12": 0.09,
+   "ao5_blur12": 0.243,
+   "ao10_blur12": 0.326
+  },
+  "albedo": {
+   "ao2_blur0": 0.046,
+   "ao5_blur0": 0.121,
+   "ao10_blur0": 0.148,
+   "ao2_blur4": 0.039,
+   "ao5_blur4": 0.123,
+   "ao10_blur4": 0.16,
+   "ao2_blur12": -0.052,
+   "ao5_blur12": 0.094,
+   "ao10_blur12": 0.165
+  },
+  "photo": {
+   "ao2_blur0": 0.056,
+   "ao5_blur0": 0.131,
+   "ao10_blur0": 0.148,
+   "ao2_blur4": 0.068,
+   "ao5_blur4": 0.15,
+   "ao10_blur4": 0.171,
+   "ao2_blur12": 0.021,
+   "ao5_blur12": 0.154,
+   "ao10_blur12": 0.202
+  },
+  "recompose_albedo_x_shading": {
+   "gain": 1.292,
+   "lum_corr_vs_photo": 0.911,
+   "albedo_alone_lum_corr": 0.827,
+   "mae": 0.0869,
+   "albedo_alone_mae": 0.0964
+  }
+ }
+}

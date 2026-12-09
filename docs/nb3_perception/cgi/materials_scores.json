@@ -1,0 +1,66 @@
+{
+ "size": [
+  1440,
+  810
+ ],
+ "palette_fit_px_frac_within_40": 0.963,
+ "median_dist_to_palette": 1.4,
+ "material_frac": {
+  "stone": 0.458,
+  "glass": 0.117,
+  "metal": 0.036,
+  "wood": 0.005,
+  "fabric/people": 0.048,
+  "vegetation": 0.123,
+  "paving": 0.086,
+  "sky": 0.127
+ },
+ "semantic_to_material": {
+  "library": {
+   "px_frac": 0.411,
+   "stone": 0.92,
+   "glass": 0.06
+  },
+  "other bldg": {
+   "px_frac": 0.111,
+   "stone": 0.21,
+   "glass": 0.77
+  },
+  "sky": {
+   "px_frac": 0.125,
+   "sky": 1.0
+  },
+  "vehicles": {
+   "px_frac": 0.012,
+   "glass": 0.37,
+   "metal": 0.62
+  },
+  "people": {
+   "px_frac": 0.032,
+   "fabric/people": 0.97
+  },
+  "trees": {
+   "px_frac": 0.124,
+   "vegetation": 0.98
+  },
+  "ground": {
+   "px_frac": 0.137,
+   "stone": 0.38,
+   "paving": 0.61
+  },
+  "poles/signs": {
+   "px_frac": 0.043,
+   "metal": 0.59,
+   "fabric/people": 0.39
+  }
+ },
+ "on_mesh_material": {
+  "stone": 0.663,
+  "glass": 0.082,
+  "metal": 0.038,
+  "fabric/people": 0.028,
+  "vegetation": 0.165,
+  "sky": 0.013
+ },
+ "sky_material_on_mesh_px_frac": 0.0129
+}

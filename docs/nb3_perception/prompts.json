@@ -1,0 +1,84 @@
+{
+ "_note": "'api' is what nb3_perception_eval.py sends (gemini-api / openrouter backends). 'gemini_app' is what was typed into gemini.google.com (Images tool, one chat per photo, photo pasted with the first prompt): the follow-ups say which image to work on and ask for the same framing, because in a chat the model otherwise edits its own last image. 016's segmentation prompt lacked the framing phrase that 017's has.",
+ "segmentation_palette": [
+  {
+   "label": "the main library building (white marble Beaux-Arts facade, including its columns, arches, steps, terraces and balustrades)",
+   "rgb": [
+    255,
+    0,
+    0
+   ]
+  },
+  {
+   "label": "other buildings and skyscrapers",
+   "rgb": [
+    128,
+    255,
+    255
+   ]
+  },
+  {
+   "label": "sky",
+   "rgb": [
+    255,
+    255,
+    0
+   ]
+  },
+  {
+   "label": "vehicles (buses, cars, taxis, trucks)",
+   "rgb": [
+    255,
+    0,
+    255
+   ]
+  },
+  {
+   "label": "people",
+   "rgb": [
+    0,
+    255,
+    0
+   ]
+  },
+  {
+   "label": "trees and other vegetation",
+   "rgb": [
+    0,
+    0,
+    255
+   ]
+  },
+  {
+   "label": "ground (road, sidewalk, plaza)",
+   "rgb": [
+    255,
+    128,
+    128
+   ]
+  },
+  {
+   "label": "street poles, traffic lights, signs, flags and other street furniture",
+   "rgb": [
+    0,
+    128,
+    128
+   ]
+  }
+ ],
+ "api": {
+  "seg": "[TASK: SEMANTIC_SEGMENTATION] Generate a semantic segmentation map where each pixel is assigned one of the following RGB colors (do not use black (0, 0, 0) or any unlisted color):\nthe main library building (white marble Beaux-Arts facade, including its columns, arches, steps, terraces and balustrades): RGB(255, 0, 0)\nother buildings and skyscrapers: RGB(128, 255, 255)\nsky: RGB(255, 255, 0)\nvehicles (buses, cars, taxis, trucks): RGB(255, 0, 255)\npeople: RGB(0, 255, 0)\ntrees and other vegetation: RGB(0, 0, 255)\nground (road, sidewalk, plaza): RGB(255, 128, 128)\nstreet poles, traffic lights, signs, flags and other street furniture: RGB(0, 128, 128)",
+  "depth_plain": "[TASK: MONOCULAR_METRIC_DEPTH] Produce a metric depth visualization for this wide outdoor or aerial scene using strictly this continuous 10x-scaled rainbow color gradient in meters (do not use any other colormap): black at 0m, dark red at 3.8m, red at 8.0m, orange at 12.8m, yellow at 18.3m, yellow-green at 24.7m, green at 32.3m, aquamarine at 41.4m, cyan at 52.8m, sky blue at 67.3m, blue at 87.1m, violet at 116m, magenta at 165m, pink at 274m, pale pink at 500m, and white at infinity. Blend smoothly across receding terrain and structures without original colors, textures, or shadows.",
+  "depth_clear": "[TASK: MONOCULAR_METRIC_DEPTH] Produce a metric depth visualization for this wide outdoor or aerial scene using strictly this continuous 10x-scaled rainbow color gradient in meters (do not use any other colormap): black at 0m, dark red at 3.8m, red at 8.0m, orange at 12.8m, yellow at 18.3m, yellow-green at 24.7m, green at 32.3m, aquamarine at 41.4m, cyan at 52.8m, sky blue at 67.3m, blue at 87.1m, violet at 116m, magenta at 165m, pink at 274m, pale pink at 500m, and white at infinity. Blend smoothly across receding terrain and structures without original colors, textures, or shadows. Predict this as if every vehicle (buses, cars, taxis), every person, every tree and all foliage, and every street pole, traffic light and sign had completely disappeared. Treat all of them as fully transparent and predict the depth of the building facade, steps and ground surfaces hidden behind them.",
+  "normals_plain": "[TASK: SURFACE_NORMAL_ESTIMATION] Generate a camera-space 3D surface normal map aligned 1:1 with every pixel of this image (+x right, +y up, +z toward viewer; R = (1 - nx)/2 * 255, G = (1 + ny)/2 * 255, B = (1 + nz)/2 * 255): camera-facing (+Z) is light blue (128, 128, 255), left-facing (-X) is pinkish red (255, 128, 128), right-facing (+X) is teal (0, 128, 128), upward-facing (+Y) is light green (128, 255, 128), downward-facing (-Y) is purple (128, 0, 128), tilted up+camera is pale cyan (128, 218, 218), tilted down+camera is indigo-violet (128, 37, 218), tilted left+camera is orchid pink (218, 128, 218), and tilted right+camera is medium blue (37, 128, 218). Preserve flat planes, smooth curved surfaces, thin structures, and sharp orientation boundaries while stripping away all lighting, shadows, and textures.",
+  "normals_clear": "[TASK: SURFACE_NORMAL_ESTIMATION] Generate a camera-space 3D surface normal map aligned 1:1 with every pixel of this image (+x right, +y up, +z toward viewer; R = (1 - nx)/2 * 255, G = (1 + ny)/2 * 255, B = (1 + nz)/2 * 255): camera-facing (+Z) is light blue (128, 128, 255), left-facing (-X) is pinkish red (255, 128, 128), right-facing (+X) is teal (0, 128, 128), upward-facing (+Y) is light green (128, 255, 128), downward-facing (-Y) is purple (128, 0, 128), tilted up+camera is pale cyan (128, 218, 218), tilted down+camera is indigo-violet (128, 37, 218), tilted left+camera is orchid pink (218, 128, 218), and tilted right+camera is medium blue (37, 128, 218). Preserve flat planes, smooth curved surfaces, thin structures, and sharp orientation boundaries while stripping away all lighting, shadows, and textures. Predict this as if every vehicle (buses, cars, taxis), every person, every tree and all foliage, and every street pole, traffic light and sign had completely disappeared. Treat all of them as fully transparent and predict the surface normals of the building facade, steps and ground surfaces hidden behind them."
+ },
+ "gemini_app": {
+  "seg_016": "[TASK: SEMANTIC_SEGMENTATION] Generate a semantic segmentation map where each pixel is assigned one of the following RGB colors (do not use black (0, 0, 0) or any unlisted color): the main library building (white marble Beaux-Arts facade, including its columns, arches, steps, terraces and balustrades): RGB(255, 0, 0); other buildings and skyscrapers: RGB(128, 255, 255); sky: RGB(255, 255, 0); vehicles (buses, cars, taxis, trucks): RGB(255, 0, 255); people: RGB(0, 255, 0); trees and other vegetation: RGB(0, 0, 255); ground (road, sidewalk, plaza): RGB(255, 128, 128); street poles, traffic lights, signs, flags and other street furniture: RGB(0, 128, 128)",
+  "seg_017": "[TASK: SEMANTIC_SEGMENTATION] Generate a semantic segmentation map of the attached photo, aligned 1:1 with every pixel and with the same framing and aspect ratio, where each pixel is assigned one of the following RGB colors (do not use black (0, 0, 0) or any unlisted color): the main library building (white marble Beaux-Arts facade, including its columns, arches, steps, terraces and balustrades): RGB(255, 0, 0); other buildings and skyscrapers: RGB(128, 255, 255); sky: RGB(255, 255, 0); vehicles (buses, cars, taxis, trucks): RGB(255, 0, 255); people: RGB(0, 255, 0); trees and other vegetation: RGB(0, 0, 255); ground (road, sidewalk, plaza): RGB(255, 128, 128); street poles, traffic lights, signs, flags and other street furniture: RGB(0, 128, 128)",
+  "depth_plain": "New task on the ORIGINAL photo I attached in my first message (not on any image you generated). [TASK: MONOCULAR_METRIC_DEPTH] Produce a metric depth visualization of that original photo, aligned 1:1 with every pixel and with the same framing and aspect ratio, for this wide outdoor or aerial scene using strictly this continuous 10x-scaled rainbow color gradient in meters (do not use any other colormap): black at 0m, dark red at 3.8m, red at 8.0m, orange at 12.8m, yellow at 18.3m, yellow-green at 24.7m, green at 32.3m, aquamarine at 41.4m, cyan at 52.8m, sky blue at 67.3m, blue at 87.1m, violet at 116m, magenta at 165m, pink at 274m, pale pink at 500m, and white at infinity. Blend smoothly across receding terrain and structures without original colors, textures, or shadows.",
+  "depth_clear": "New task on the ORIGINAL photo I attached in my first message (not on any image you generated). [TASK: MONOCULAR_METRIC_DEPTH] Produce a metric depth visualization of that original photo, aligned 1:1 with every pixel and with the same framing and aspect ratio, for this wide outdoor or aerial scene using strictly this continuous 10x-scaled rainbow color gradient in meters (do not use any other colormap): black at 0m, dark red at 3.8m, red at 8.0m, orange at 12.8m, yellow at 18.3m, yellow-green at 24.7m, green at 32.3m, aquamarine at 41.4m, cyan at 52.8m, sky blue at 67.3m, blue at 87.1m, violet at 116m, magenta at 165m, pink at 274m, pale pink at 500m, and white at infinity. Blend smoothly across receding terrain and structures without original colors, textures, or shadows. Predict this as if every vehicle (buses, cars, taxis), every person, every tree and all foliage, and every street pole, traffic light and sign had completely disappeared. Treat all of them as fully transparent and predict the depth of the building facade, steps and ground surfaces hidden behind them.",
+  "normals_plain": "New task on the ORIGINAL photo I attached in my first message (not on any image you generated). [TASK: SURFACE_NORMAL_ESTIMATION] Generate a camera-space 3D surface normal map of that original photo, aligned 1:1 with every pixel and with the same framing and aspect ratio (+x right, +y up, +z toward viewer; R = (1 - nx)/2 * 255, G = (1 + ny)/2 * 255, B = (1 + nz)/2 * 255): camera-facing (+Z) is light blue (128, 128, 255), left-facing (-X) is pinkish red (255, 128, 128), right-facing (+X) is teal (0, 128, 128), upward-facing (+Y) is light green (128, 255, 128), downward-facing (-Y) is purple (128, 0, 128), tilted up+camera is pale cyan (128, 218, 218), tilted down+camera is indigo-violet (128, 37, 218), tilted left+camera is orchid pink (218, 128, 218), and tilted right+camera is medium blue (37, 128, 218). Preserve flat planes, smooth curved surfaces, thin structures, and sharp orientation boundaries while stripping away all lighting, shadows, and textures.",
+  "normals_clear": "New task on the ORIGINAL photo I attached in my first message (not on any image you generated). [TASK: SURFACE_NORMAL_ESTIMATION] Generate a camera-space 3D surface normal map of that original photo, aligned 1:1 with every pixel and with the same framing and aspect ratio (+x right, +y up, +z toward viewer; R = (1 - nx)/2 * 255, G = (1 + ny)/2 * 255, B = (1 + nz)/2 * 255): camera-facing (+Z) is light blue (128, 128, 255), left-facing (-X) is pinkish red (255, 128, 128), right-facing (+X) is teal (0, 128, 128), upward-facing (+Y) is light green (128, 255, 128), downward-facing (-Y) is purple (128, 0, 128), tilted up+camera is pale cyan (128, 218, 218), tilted down+camera is indigo-violet (128, 37, 218), tilted left+camera is orchid pink (218, 128, 218), and tilted right+camera is medium blue (37, 128, 218). Preserve flat planes, smooth curved surfaces, thin structures, and sharp orientation boundaries while stripping away all lighting, shadows, and textures. Predict this as if every vehicle (buses, cars, taxis), every person, every tree and all foliage, and every street pole, traffic light and sign had completely disappeared. Treat all of them as fully transparent and predict the surface normals of the building facade, steps and ground surfaces hidden behind them."
+ }
+}

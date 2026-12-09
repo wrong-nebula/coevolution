@@ -1,0 +1,49 @@
+{
+ "photo": {
+  "blur2": {
+   "lum_corr": 0.536,
+   "lum_log_ratio_mad": 0.1916,
+   "chroma_diff_median": 0.0247,
+   "lum_contrast_017": 0.632,
+   "lum_contrast_016": 0.455
+  },
+  "blur4": {
+   "lum_corr": 0.608,
+   "lum_log_ratio_mad": 0.1624,
+   "chroma_diff_median": 0.0221,
+   "lum_contrast_017": 0.569,
+   "lum_contrast_016": 0.377
+  },
+  "blur8": {
+   "lum_corr": 0.677,
+   "lum_log_ratio_mad": 0.1279,
+   "chroma_diff_median": 0.0183,
+   "lum_contrast_017": 0.466,
+   "lum_contrast_016": 0.283
+  }
+ },
+ "albedo": {
+  "blur2": {
+   "lum_corr": 0.452,
+   "lum_log_ratio_mad": 0.1397,
+   "chroma_diff_median": 0.0175,
+   "lum_contrast_017": 0.427,
+   "lum_contrast_016": 0.299
+  },
+  "blur4": {
+   "lum_corr": 0.519,
+   "lum_log_ratio_mad": 0.1219,
+   "chroma_diff_median": 0.0165,
+   "lum_contrast_017": 0.39,
+   "lum_contrast_016": 0.244
+  },
+  "blur8": {
+   "lum_corr": 0.568,
+   "lum_log_ratio_mad": 0.1124,
+   "chroma_diff_median": 0.0154,
+   "lum_contrast_017": 0.332,
+   "lum_contrast_016": 0.184
+  }
+ },
+ "n_points": 112134
+}

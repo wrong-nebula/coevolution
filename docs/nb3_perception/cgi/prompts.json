@@ -1,0 +1,80 @@
+{
+ "prompts": {
+  "albedo": "New task on the ORIGINAL photo I attached in my first message (not on any image you generated). [TASK: INTRINSIC_ALBEDO] Generate the diffuse albedo (base color) map of that original photo, aligned 1:1 with every pixel and with the same framing and aspect ratio. Show every surface only in its own intrinsic material color, as if lit by perfectly uniform, shadowless white light from every direction: remove all cast shadows, shading, ambient occlusion, sky and sun color casts, specular highlights and reflections, but keep every texture, pattern, stain and painted detail exactly where it is. Keep all objects, people and vehicles in place. Paint the sky pure black (0, 0, 0).",
+  "shading": "New task on the ORIGINAL photo I attached in my first message (not on any image you generated). [TASK: INTRINSIC_SHADING] Generate a grayscale shading map of that original photo, aligned 1:1 with every pixel and with the same framing and aspect ratio: the amount of light arriving at each surface, including direct light, cast shadows, ambient occlusion and interreflections, with all material color and texture removed, as if every object were made of the same uniform matte white clay. White (255) is the brightest lit surface and black (0) receives no light. Paint the sky pure black (0, 0, 0).",
+  "ao": "New task on the ORIGINAL photo I attached in my first message (not on any image you generated). [TASK: AMBIENT_OCCLUSION] Generate a grayscale ambient occlusion map of that original photo, aligned 1:1 with every pixel and with the same framing and aspect ratio: for every surface point, how open it is to light arriving from its whole visible hemisphere, as in a ray-traced ambient occlusion bake with a reach of about 5 meters. White (255) is fully open and black (0) is fully enclosed; deep recesses, inner corners, the insides of arches and doorways, and contact areas between objects are dark. Ignore direct sunlight, cast shadows, material colors and textures. Paint the sky pure white (255, 255, 255).",
+  "materials": "New task on the ORIGINAL photo I attached in my first message (not on any image you generated). [TASK: MATERIAL_SEGMENTATION] Generate a physical material segmentation map of that original photo, aligned 1:1 with every pixel and with the same framing and aspect ratio, where each pixel is assigned the material of the surface it shows, using one of the following RGB colors (do not use black (0, 0, 0) or any unlisted color): stone and marble masonry (walls, columns, steps, sculpture, balustrades, urns): RGB(255, 0, 0); glass (windows, glazed doors, glass curtain walls of other buildings): RGB(128, 255, 255); metal (lamps, poles, railings, traffic signals, vehicle bodies): RGB(255, 255, 0); wood (doors, benches): RGB(255, 0, 255); fabric, paper and people (banners, flags, posters, clothing, skin): RGB(0, 255, 0); vegetation (trees, foliage, plants): RGB(0, 0, 255); paving (asphalt road, concrete sidewalk, stone plaza): RGB(255, 128, 128); sky: RGB(0, 128, 128)",
+  "elevation": "New task on the ORIGINAL photo I attached in my first message (not on any image you generated). [TASK: ORTHOGRAPHIC_ELEVATION] From that original photo, generate an architect's orthographic front elevation of the library's main facade: the facade plane exactly parallel to the image plane, no perspective at all (every vertical line vertical, every horizontal line horizontal and parallel), one uniform scale, and the whole width of the facade with both wings, the central portico centered in the frame. Remove every vehicle, person, tree, pole, lamp post, sign and banner, and show the facade hidden behind them. Photographic stone texture under soft, even daylight, on a plain white background instead of the sky and neighbouring buildings.",
+  "novel_view": "New task on the ORIGINAL photo I attached in my first message (not on any image you generated). [TASK: NOVEL_VIEW_SYNTHESIS] Render the same scene as that original photo from a new camera position: orbit the camera 30 degrees to its right (counter-clockwise seen from above, so the camera moves toward the library's right wing) around the center of the library's central portico, keeping the same distance, camera height, lens and time of day. Keep every building, tree, lamp, sign and the street layout geometrically consistent in 3D, so that the right-hand side of the portico and the right wing turn toward the camera.",
+  "render_from_normals": "[TASK: RENDER_FROM_NORMALS] The attached image is a camera-space surface normal render (OpenGL convention: R = (1 - nx)/2, G = (1 + ny)/2, B = (1 + nz)/2) of an untextured, coarse 3D scan of the New York Public Library's Fifth Avenue facade; dark gray pixels are empty. Render a photorealistic daytime photograph of exactly this geometry, aligned 1:1 with every pixel and with the same framing and aspect ratio: white marble, bronze lamps and doors, a soft overcast sky where the render is empty. Keep the silhouette and the positions of every column, arch, window and cornice exactly as in the normal map, and add the real building's fine carved detail on top. Do not add people, vehicles or trees."
+ },
+ "material_legend": [
+  {
+   "label": "stone and marble masonry (walls, columns, steps, sculpture, balustrades, urns)",
+   "rgb": [
+    255,
+    0,
+    0
+   ]
+  },
+  {
+   "label": "glass (windows, glazed doors, glass curtain walls of other buildings)",
+   "rgb": [
+    128,
+    255,
+    255
+   ]
+  },
+  {
+   "label": "metal (lamps, poles, railings, traffic signals, vehicle bodies)",
+   "rgb": [
+    255,
+    255,
+    0
+   ]
+  },
+  {
+   "label": "wood (doors, benches)",
+   "rgb": [
+    255,
+    0,
+    255
+   ]
+  },
+  {
+   "label": "fabric, paper and people (banners, flags, posters, clothing, skin)",
+   "rgb": [
+    0,
+    255,
+    0
+   ]
+  },
+  {
+   "label": "vegetation (trees, foliage, plants)",
+   "rgb": [
+    0,
+    0,
+    255
+   ]
+  },
+  {
+   "label": "paving (asphalt road, concrete sidewalk, stone plaza)",
+   "rgb": [
+    255,
+    128,
+    128
+   ]
+  },
+  {
+   "label": "sky",
+   "rgb": [
+    0,
+    128,
+    128
+   ]
+  }
+ ],
+ "notes": {
+  "novel_view": "v1 said 'to the right (clockwise seen from above)', which is self-contradictory; two v1 attempts died on network resets before an image came back. v2 fixes the direction."
+ }
+}
