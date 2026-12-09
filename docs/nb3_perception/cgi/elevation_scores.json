@@ -1,0 +1,77 @@
+{
+ "blur0.15m": {
+  "sx": 20.83,
+  "sy": 20.57,
+  "aspect_sy_over_sx": 0.988,
+  "corr": 0.575,
+  "iso_scale": 20.82,
+  "iso_corr": 0.575
+ },
+ "blur0.3m": {
+  "sx": 20.89,
+  "sy": 20.02,
+  "aspect_sy_over_sx": 0.958,
+  "corr": 0.601,
+  "iso_scale": 20.81,
+  "iso_corr": 0.599
+ },
+ "blur0.6m": {
+  "sx": 21.23,
+  "sy": 16.57,
+  "aspect_sy_over_sx": 0.78,
+  "corr": 0.647,
+  "iso_scale": 20.76,
+  "iso_corr": 0.617
+ },
+ "hand_measured": {
+  "center_arch_height_over_width": {
+   "nb3_016_elevation": 2.35,
+   "mesh": 2.02,
+   "photo_017": 2.1
+  },
+  "left_arch_height_over_width": {
+   "mesh": 2.35,
+   "photo_017": 2.28
+  },
+  "center_arch_height_over_column_pair_spacing": {
+   "nb3_016_elevation": 1.29,
+   "mesh": 1.07,
+   "photo_017": 1.23
+  },
+  "outer_columns_over_pair_spacing": {
+   "nb3_016_elevation": 2.75,
+   "photo_017": 2.81
+  },
+  "nb3_px": {
+   "center_arch_opening": [
+    1193,
+    1302
+   ],
+   "apex_y": 815,
+   "threshold_y": 1071,
+   "pair_centers": [
+    1147,
+    1346
+   ],
+   "outer_columns": [
+    973,
+    1520
+   ]
+  },
+  "mesh_m": {
+   "center_opening_width": 5.4,
+   "left_right_opening_width": [
+    4.55,
+    4.6
+   ],
+   "springing_z": 12.3,
+   "apex_z": 15.0,
+   "floor_z": 4.1,
+   "pair_centers_u": [
+    -4.9,
+    5.25
+   ]
+  },
+  "caveat": "016 shows only the left half; NB3 mirrored the right half. Mesh lacks the central pediment and is 12 cm TSDF; photo 017 may be keystone-corrected."
+ }
+}

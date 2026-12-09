@@ -82,6 +82,13 @@ The per-pixel errors are about 40° median, but they mostly measure the mesh. At
 - **Absolute depth:** never trust NB3's absolute depth. It is 1.5–2× short on both photos. It needs a scale, and on frontal views probably a shift, from the calibrated poses or the mesh.
 - **Relief:** on flat frontal facades the relief can be badly off. On oblique views it is good.
 
+## Follow-up: CGI / 3D prompts
+
+[cgi/README.md](cgi/README.md) tests albedo, shading, AO, materials, orthographic elevation, novel view and render-from-normals on the same photos and mesh. In short:
+- AO tracks the mesh's ray-traced AO about twice as well as the photo does.
+- The material map agrees with NB3's own segmentation (92–100 % per class).
+- From the mesh's normal map alone, NB3 renders a photoreal image pixel-aligned to the scan, whose added detail lines up with the real photo.
+
 ## Files
 
 ```

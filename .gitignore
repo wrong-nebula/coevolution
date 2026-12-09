@@ -18,3 +18,6 @@ runs/
 docs/nb3_perception/*/photo.png
 docs/nb3_perception/*/gt.npz
 docs/nb3_perception/*/decoded.npz
+# nb3_cgi_eval.py caches (rebuilt by `nb3_cgi_eval.py refs` / `score`)
+docs/nb3_perception/cgi/refs/*.npz
+docs/nb3_perception/cgi/017/materials_decoded.npy
